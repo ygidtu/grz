@@ -27,6 +27,49 @@ cargo bench --bench genomics   # criterion 基准（--quick 更快）
 ```
 跨平台：Linux x86_64 / macOS arm64 / Windows x86_64。压缩后端含纯 Rust（brotli/lz4/flate2）与 C 加速（**libdeflate** 加速 deflate、**zstd** 内含 FSE/HUF 熵编码）；后者需 C 工具链（`cc`/`gcc`）。
 
+## 跨平台编译
+
+因含 C 加速后端（libdeflate、zstd 自带 C 源码，经 `cc` 编译并**静态嵌入**二进制），跨平台需目标平台的 C 工具链。
+
+### 本机原生构建
+```bash
+cargo build --release                 # 当前平台，产物 target/release/gz
+```
+
+### 指定 Rust target
+```bash
+# Linux x86_64（glibc）
+cargo build --release --target x86_64-unknown-linux-gnu
+
+# Linux x86_64（musl，静态链接、无 glibc 依赖，最通用）
+rustup target add x86_64-unknown-linux-musl
+sudo dnf install musl-tools           # Fedora/RHEL；Debian/Ubuntu: sudo apt install musl-tools
+cargo build --release --target x86_64-unknown-linux-musl
+# 产物 target/x86_64-unknown-linux-musl/release/gz（ldd: statically linked）
+
+# macOS（Apple Silicon；需在 macOS 上构建，或用 osxcross）
+cargo build --release --target aarch64-apple-darwin
+
+# Windows（需 MSVC 生成工具，或 cargo-xwin 交叉）
+cargo build --release --target x86_64-pc-windows-msvc
+```
+> 本仓库 `.cargo/config.toml` 已为 `x86_64-unknown-linux-musl` 配置 `linker = "musl-gcc"`。若不便安装 `musl-tools`，可用现有 musl sysroot 造 `musl-gcc` 包装，或改用下面的 zig 方案。
+
+### 交叉编译（推荐 cargo-zigbuild，自动提供各 target 的 C 交叉工具链）
+```bash
+cargo install cargo-zigbuild
+rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl x86_64-apple-darwin
+cargo zigbuild --release --target x86_64-unknown-linux-musl
+```
+
+### 通用性与 glibc
+- **musl 静态二进制**：无动态依赖，可在任意同架构 Linux（含 CentOS 7 / Ubuntu 18.04 等旧 glibc）直接运行。
+- **gnu 二进制**：受编译机 glibc 版本约束（本项目实测需 glibc ≥ 2.34，源于 Rust 运行时 + rayon/pthread，与是否引入 C 无关）。要支持更旧 glibc，请用 musl 目标或在对应旧系统上编译。
+- 架构需匹配（x86_64 二进制不能在 arm64 运行）；libdeflate/zstd 的 SIMD 为运行时 dispatch，x86_64 内 SSE2/AVX2 安全。
+
+### 纯 Rust 无 C 构建（可选）
+若目标环境完全无 C 工具链，可移除 `libdeflater`/`zstd` 依赖，仅保留纯 Rust 后端（brotli/lz4/flate2）：功能与格式不变，但 deflate 压缩与 zstd 解压吞吐下降。
+
 ## 使用
 ```bash
 gz compress <in> [-o out] [-f] [--format fastq|sam|bam|vcf]
