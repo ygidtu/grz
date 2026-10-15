@@ -1,0 +1,47 @@
+[package]
+name = "genozip-rs"
+version = "0.1.0"
+edition = "2021"
+description = "教学用基因组数据压缩/解压工具（借鉴 genozip 的分块+列式转置+专用编码+通用压缩思想，自研容器格式）"
+license = "MIT"
+repository = "https://github.com/ygidtu/genozip-rs.git"
+keywords = ["genomics", "compression", "bioinformatics", "fastq", "bam"]
+categories = ["command-line-utilities", "science"]
+
+[[bin]]
+name = "gz"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+thiserror = "2"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+flate2 = "1"
+brotli = "7"
+lz4_flex = "0.11"
+crc32fast = "1"
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
+rayon = "1"
+libdeflater = "1.26.1"
+zstd = "0.14.2"
+
+[dev-dependencies]
+proptest = "1"
+flate2 = "1"
+criterion = { version = "0.5", features = ["html_reports"] }
+
+[[bench]]
+name = "genomics"
+harness = false
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+
+[profile.bench]
+opt-level = 3
+lto = "fat"
+codegen-units = 1

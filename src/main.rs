@@ -1,0 +1,736 @@
+//! `gz` —— 命令行入口（compress / decompress / verify / info），流式 + 并行。
+use clap::{Parser, Subcommand};
+use flate2::read::MultiGzDecoder;
+use genozip_rs::compress::Strategy;
+use genozip_rs::container::{self, CompressOptions};
+use genozip_rs::error::{exit, GzError, GzResult};
+use genozip_rs::parse::bam::{self, BgzfReader, BgzfWriter};
+use genozip_rs::parse::FormatCodec;
+use genozip_rs::reference::Reference;
+use std::fs::File;
+use std::io::{stdin, stdout, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+#[derive(Parser)]
+#[command(
+    name = "gz",
+    version,
+    about = "教学用基因组数据压缩/解压工具（VCF/BAM/SAM/FASTQ，借鉴 genozip 思想，自研 .grz 格式）"
+)]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+    #[arg(short, long, global = true, action = clap::ArgAction::Count)]
+    verbose: u8,
+    #[arg(short, long, global = true)]
+    quiet: bool,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    Compress(CompressArgs),
+    /// 从 .grz 解压（文本默认输出 gzip；`-p/--plain-text` 输出纯文本；BAM 恒为 BGZF）
+    Decompress(DecompressArgs),
+    /// 校验 .grz 完整性（解码 + 摘要比对）
+    Verify(VerifyArgs),
+    /// 显示 .grz 元数据（genols 风格）
+    Info(InfoArgs),
+}
+
+#[derive(clap::Args)]
+struct CompressArgs {
+    input: PathBuf,
+    /// paired-end 第二个输入（R2）；与 `--paired` 一起使用
+    input2: Option<PathBuf>,
+    /// 将 paired-end FASTQ（R1+R2）打包为单个 .grz（外层 paired 容器，内含两个子 .grz）
+    #[arg(long)]
+    paired: bool,
+    #[arg(short, long)]
+    output: Option<PathBuf>,
+    #[arg(short, long)]
+    force: bool,
+    /// 覆盖格式检测：fastq | sam | bam | vcf
+    #[arg(long)]
+    format: Option<String>,
+    #[arg(long, default_value_t = 4.0)]
+    vblock_mb: f64,
+    #[arg(long, default_value = "auto")]
+    compressor: String,
+    #[arg(long, default_value_t = 6)]
+    level: u32,
+    /// 并行线程数（0=自动）
+    #[arg(long, default_value_t = 0)]
+    threads: usize,
+    /// 关闭文件级校验和
+    #[arg(long)]
+    no_checksum: bool,
+    /// 参考基因组 FASTA（BAM/SAM 启用 ART 差分编码）
+    #[arg(long)]
+    reference: Option<PathBuf>,
+}
+
+#[derive(clap::Args)]
+struct DecompressArgs {
+    input: PathBuf,
+    #[arg(short, long)]
+    output: Option<PathBuf>,
+    #[arg(short, long)]
+    force: bool,
+    /// 使用容器内记录的原始文件名作为默认输出名
+    #[arg(long)]
+    keep_name: bool,
+    /// 参考基因组 FASTA（解压 ART 差分编码的 BAM 时必需）
+    #[arg(long)]
+    reference: Option<PathBuf>,
+    /// 输出为未压缩纯文本；默认输出 gzip 压缩（BAM 始终为 BGZF，此参数对其无效）
+    #[arg(short = 'p', long = "plain-text")]
+    plain_text: bool,
+    /// 并行解压线程数（0=自动）：并行解码 VBlock + 并行 gzip member
+    #[arg(long, default_value_t = 0)]
+    threads: usize,
+    /// 输出 gzip 的压缩级别（0-9，默认 6）；仅 gzip 输出模式生效
+    #[arg(long, default_value_t = 6)]
+    level: u32,
+}
+
+#[derive(clap::Args)]
+struct VerifyArgs {
+    input: PathBuf,
+    /// 参考基因组 FASTA（校验 ART 差分编码的 BAM 时必需）
+    #[arg(long)]
+    reference: Option<PathBuf>,
+}
+
+#[derive(clap::Args)]
+struct InfoArgs {
+    input: PathBuf,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InputKind {
+    Plain,
+    GzText,
+    Bam,
+}
+
+fn main() {
+    let cli = Cli::parse();
+    init_tracing(cli.verbose, cli.quiet);
+    match run(&cli) {
+        Ok(code) => std::process::exit(code),
+        Err(e) => {
+            eprintln!("gz: {e}");
+            let code = match e.downcast_ref::<GzError>() {
+                Some(ge) => ge.exit_code(),
+                None => exit::GENERAL_ERROR,
+            };
+            std::process::exit(code);
+        }
+    }
+}
+
+fn run(cli: &Cli) -> anyhow::Result<i32> {
+    match &cli.cmd {
+        Cmd::Compress(a) => cmd_compress(a, cli.quiet).map(|_| exit::OK),
+        Cmd::Decompress(a) => cmd_decompress(a).map(|_| exit::OK),
+        Cmd::Verify(a) => cmd_verify(a, cli.quiet).map(|_| exit::OK),
+        Cmd::Info(a) => cmd_info(a).map(|_| exit::OK),
+    }
+}
+
+fn init_tracing(verbose: u8, quiet: bool) {
+    let level = if quiet {
+        "error"
+    } else {
+        match verbose {
+            0 => "warn",
+            1 => "info",
+            _ => "debug",
+        }
+    };
+    let filter = std::env::var("RUST_LOG").unwrap_or_else(|_| level.to_string());
+    tracing_subscriber::fmt().with_env_filter(filter).with_target(false).init();
+}
+
+// ------------------------- 输入/输出辅助 -------------------------
+
+fn read_container(path: &Path) -> GzResult<Vec<u8>> {
+    if path.as_os_str() == "-" {
+        let mut buf = Vec::new();
+        stdin().read_to_end(&mut buf).map_err(GzError::Io)?;
+        Ok(buf)
+    } else {
+        std::fs::read(path).map_err(|e| {
+            GzError::Io(std::io::Error::new(e.kind(), format!("{}: {e}", path.display())))
+        })
+    }
+}
+
+fn open_write(path: &Path, force: bool) -> GzResult<Box<dyn Write>> {
+    if path.as_os_str() == "-" {
+        return Ok(Box::new(stdout()));
+    }
+    if path.exists() && !force {
+        return Err(GzError::OutputExists(path.display().to_string()));
+    }
+    let f = File::create(path).map_err(|e| {
+        GzError::Io(std::io::Error::new(e.kind(), format!("{}: {e}", path.display())))
+    })?;
+    Ok(Box::new(BufWriter::with_capacity(1 << 20, f)))
+}
+
+/// 依据扩展名或 --format 选择解析器与输入解码方式。reference 存在时 BAM 使用 ART 差分编解码器。
+fn pick_format(
+    path: &Path,
+    explicit: Option<&str>,
+    reference: Option<&Arc<Reference>>,
+) -> GzResult<(Box<dyn FormatCodec>, InputKind)> {
+    let name = match explicit {
+        Some(s) => s.to_ascii_lowercase(),
+        None => {
+            let p = path.to_string_lossy().to_ascii_lowercase();
+            if p == "-" {
+                return Err(GzError::UnsupportedFormat("stdin 需显式 --format 指定格式".into()));
+            }
+            let gz = p.ends_with(".gz");
+            let base = if gz { &p[..p.len() - 3] } else { &p };
+            if base.ends_with(".bam") {
+                "bam"
+            } else if base.ends_with(".fastq") || base.ends_with(".fq") {
+                if gz {
+                    "fastq.gz"
+                } else {
+                    "fastq"
+                }
+            } else if base.ends_with(".sam") {
+                "sam"
+            } else if base.ends_with(".vcf") {
+                if gz {
+                    "vcf.gz"
+                } else {
+                    "vcf"
+                }
+            } else {
+                return Err(GzError::UnsupportedFormat(format!(
+                    "无法从扩展名判断格式: {}（可用 --format 指定）",
+                    path.display()
+                )));
+            }
+            .to_string()
+        }
+    };
+    match name.as_str() {
+        "fastq" | "fq" => Ok((Box::new(genozip_rs::parse::fastq::Fastq), InputKind::Plain)),
+        "fastq.gz" | "fq.gz" => Ok((Box::new(genozip_rs::parse::fastq::Fastq), InputKind::GzText)),
+        "sam" => {
+            let codec: Box<dyn FormatCodec> = match reference {
+                Some(r) => Box::new(genozip_rs::parse::sam::SamWithRef::new(r.clone())),
+                None => Box::new(genozip_rs::parse::sam::Sam),
+            };
+            Ok((codec, InputKind::Plain))
+        }
+        "bam" => {
+            let codec: Box<dyn FormatCodec> = match reference {
+                Some(r) => Box::new(bam::BamWithRef::new(r.clone())),
+                None => Box::new(bam::Bam),
+            };
+            Ok((codec, InputKind::Bam))
+        }
+        "vcf" => Ok((Box::new(genozip_rs::parse::vcf::Vcf), InputKind::Plain)),
+        "vcf.gz" => Ok((Box::new(genozip_rs::parse::vcf::Vcf), InputKind::GzText)),
+        other => Err(GzError::UnsupportedFormat(format!("未知格式: {other}"))),
+    }
+}
+
+/// 加载参考 FASTA。
+fn load_reference(path: &Path) -> GzResult<Reference> {
+    let bytes = std::fs::read(path).map_err(|e| {
+        GzError::Io(std::io::Error::new(e.kind(), format!("参考 {}: {e}", path.display())))
+    })?;
+    Reference::from_fasta(&bytes)
+}
+
+fn open_input(path: &Path, kind: InputKind) -> GzResult<Box<dyn Read>> {
+    let raw: Box<dyn Read> = if path.as_os_str() == "-" {
+        Box::new(stdin())
+    } else {
+        Box::new(File::open(path).map_err(|e| {
+            GzError::Io(std::io::Error::new(e.kind(), format!("{}: {e}", path.display())))
+        })?)
+    };
+    Ok(match kind {
+        InputKind::Plain => raw,
+        InputKind::GzText => Box::new(MultiGzDecoder::new(raw)),
+        InputKind::Bam => Box::new(BgzfReader::new(raw)),
+    })
+}
+
+// ------------------------- 子命令 -------------------------
+
+fn cmd_compress(a: &CompressArgs, quiet: bool) -> anyhow::Result<()> {
+    if a.paired {
+        return cmd_compress_paired(a, quiet).map_err(anyhow::Error::from);
+    }
+    let reference = a
+        .reference
+        .as_ref()
+        .map(|p| load_reference(p).map(Arc::new))
+        .transpose()
+        .map_err(anyhow::Error::from)?;
+    let (fmt, kind) = pick_format(&a.input, a.format.as_deref(), reference.as_ref())
+        .map_err(anyhow::Error::from)?;
+    let reader = open_input(&a.input, kind).map_err(anyhow::Error::from)?;
+    let mut br = BufReader::with_capacity(1 << 20, reader);
+
+    let strategy = Strategy::parse(&a.compressor).map_err(anyhow::Error::from)?;
+    let opts = CompressOptions {
+        vblock_bytes: (a.vblock_mb.max(0.001) * 1024.0 * 1024.0) as usize,
+        strategy,
+        level: a.level,
+        threads: a.threads,
+        checksum: !a.no_checksum,
+        reference: reference.clone(),
+    };
+
+    let out_path = match &a.output {
+        Some(p) => p.clone(),
+        None if a.input.as_os_str() == "-" => PathBuf::from("-"),
+        None => {
+            let mut s = a.input.clone().into_os_string();
+            s.push(".grz");
+            PathBuf::from(s)
+        }
+    };
+    let orig_name =
+        a.input.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+
+    let mut writer = open_write(&out_path, a.force).map_err(anyhow::Error::from)?;
+    let stats = container::compress_stream(&mut br, &mut writer, fmt.as_ref(), &opts, &orig_name)
+        .map_err(anyhow::Error::from)?;
+    writer.flush().map_err(anyhow::Error::from)?;
+
+    if !quiet {
+        let ratio = if stats.compressed_size == 0 {
+            0.0
+        } else {
+            stats.original_size as f64 / stats.compressed_size as f64
+        };
+        eprintln!(
+            "已压缩 {} -> {}  ({} -> {} 字节, {:.2}x, {} VBlock, {} 记录)",
+            a.input.display(),
+            out_path.display(),
+            stats.original_size,
+            stats.compressed_size,
+            ratio,
+            stats.vblocks,
+            stats.record_count
+        );
+    }
+    Ok(())
+}
+
+/// 解压输出编码模式。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum OutMode {
+    /// 未压缩纯文本（仅 `-p/--plain-text`）。
+    Plain,
+    /// gzip 压缩（文本格式默认）。
+    Gzip,
+    /// BGZF（BAM 始终如此）。
+    Bgzf,
+}
+
+/// 依据模式推导默认输出路径（未显式 `-o` 时）。
+fn derive_out_path(input: &Path, orig_name: &str, keep_name: bool, mode: OutMode) -> PathBuf {
+    let base = if keep_name && !orig_name.is_empty() {
+        orig_name.to_string()
+    } else {
+        let s = input.to_string_lossy().to_string();
+        s.strip_suffix(".grz").map(|x| x.to_string()).unwrap_or_else(|| format!("{s}.out"))
+    };
+    let named = match mode {
+        OutMode::Gzip => {
+            if base.ends_with(".gz") {
+                base
+            } else {
+                format!("{base}.gz")
+            }
+        }
+        OutMode::Plain => base.strip_suffix(".gz").map(|x| x.to_string()).unwrap_or(base),
+        OutMode::Bgzf => {
+            if base.ends_with(".bam") {
+                base
+            } else {
+                format!("{base}.bam")
+            }
+        }
+    };
+    PathBuf::from(named)
+}
+
+fn cmd_decompress(a: &DecompressArgs) -> anyhow::Result<()> {
+    // stdin 或 --keep-name（需 footer 内原始名）→ 全量缓冲路径。
+    if a.input.as_os_str() == "-" || a.keep_name {
+        return cmd_decompress_buffered(a);
+    }
+    // 文件输入：流式解压（峰值内存 ≈ threads×vblock，不再全量载入容器）。
+    let mut f = File::open(&a.input).map_err(|e| {
+        anyhow::Error::from(GzError::Io(std::io::Error::new(
+            e.kind(),
+            format!("{}: {e}", a.input.display()),
+        )))
+    })?;
+    let mut m = [0u8; 5];
+    let got = f.read(&mut m).map_err(anyhow::Error::from)?;
+    f.seek(SeekFrom::Start(0)).map_err(anyhow::Error::from)?;
+    if got == 5 && m == *container::PAIRED_MAGIC {
+        return cmd_decompress_paired_stream(f, a).map_err(anyhow::Error::from);
+    }
+    let hdr = container::read_header(&mut f).map_err(anyhow::Error::from)?;
+    f.seek(SeekFrom::Start(0)).map_err(anyhow::Error::from)?;
+    let is_bam = hdr.format_id == container::FORMAT_BAM;
+    let mode = if is_bam {
+        if a.plain_text {
+            eprintln!("gz: 提示：BAM 输出始终为 BGZF，--plain-text 对其无效");
+        }
+        OutMode::Bgzf
+    } else if a.plain_text {
+        OutMode::Plain
+    } else {
+        OutMode::Gzip
+    };
+
+    let out_path = match &a.output {
+        Some(p) => p.clone(),
+        None => derive_out_path(&a.input, "", false, mode),
+    };
+    let reference = a
+        .reference
+        .as_ref()
+        .map(|p| load_reference(p).map(Arc::new))
+        .transpose()
+        .map_err(anyhow::Error::from)?;
+
+    let file_writer = open_write(&out_path, a.force).map_err(anyhow::Error::from)?;
+    let mut br = BufReader::with_capacity(1 << 20, f);
+    match mode {
+        OutMode::Bgzf => {
+            let mut bw = BgzfWriter::new(file_writer);
+            container::decompress_parallel(&mut br, &mut bw, reference, a.threads, a.level, false)
+                .map_err(anyhow::Error::from)?;
+            bw.finish().map_err(anyhow::Error::from)?;
+        }
+        OutMode::Gzip => {
+            let mut w = file_writer;
+            container::decompress_parallel(&mut br, &mut w, reference, a.threads, a.level, true)
+                .map_err(anyhow::Error::from)?;
+        }
+        OutMode::Plain => {
+            let mut w = file_writer;
+            container::decompress_parallel(&mut br, &mut w, reference, a.threads, a.level, false)
+                .map_err(anyhow::Error::from)?;
+        }
+    }
+    Ok(())
+}
+
+/// 全量缓冲解压（stdin / --keep-name 回退路径）。
+fn cmd_decompress_buffered(a: &DecompressArgs) -> anyhow::Result<()> {
+    let container = read_container(&a.input).map_err(anyhow::Error::from)?;
+    if container.starts_with(container::PAIRED_MAGIC) {
+        return cmd_decompress_paired(&container, a).map_err(anyhow::Error::from);
+    }
+    let parsed = container::parse_container(&container).map_err(anyhow::Error::from)?;
+    let is_bam = parsed.header.format_id == container::FORMAT_BAM;
+    let mode = if is_bam {
+        if a.plain_text {
+            eprintln!("gz: 提示：BAM 输出始终为 BGZF，--plain-text 对其无效");
+        }
+        OutMode::Bgzf
+    } else if a.plain_text {
+        OutMode::Plain
+    } else {
+        OutMode::Gzip
+    };
+    let out_path = match &a.output {
+        Some(p) => p.clone(),
+        None if a.input.as_os_str() == "-" => PathBuf::from("-"),
+        None => derive_out_path(&a.input, &parsed.orig_name, a.keep_name, mode),
+    };
+    let reference = a
+        .reference
+        .as_ref()
+        .map(|p| load_reference(p).map(Arc::new))
+        .transpose()
+        .map_err(anyhow::Error::from)?;
+    let file_writer = open_write(&out_path, a.force).map_err(anyhow::Error::from)?;
+    match mode {
+        OutMode::Bgzf => {
+            let mut bw = BgzfWriter::new(file_writer);
+            container::decompress_parallel(
+                &container[..],
+                &mut bw,
+                reference,
+                a.threads,
+                a.level,
+                false,
+            )
+            .map_err(anyhow::Error::from)?;
+            bw.finish().map_err(anyhow::Error::from)?;
+        }
+        OutMode::Gzip => {
+            let mut w = file_writer;
+            container::decompress_parallel(
+                &container[..],
+                &mut w,
+                reference,
+                a.threads,
+                a.level,
+                true,
+            )
+            .map_err(anyhow::Error::from)?;
+        }
+        OutMode::Plain => {
+            let mut w = file_writer;
+            container::decompress_parallel(
+                &container[..],
+                &mut w,
+                reference,
+                a.threads,
+                a.level,
+                false,
+            )
+            .map_err(anyhow::Error::from)?;
+        }
+    }
+    Ok(())
+}
+
+/// paired 流式解压：读 paired 头部 → 用 take(len) 把两个子 .grz 分别喂给并行解压，不整体载入。
+fn cmd_decompress_paired_stream(mut f: File, a: &DecompressArgs) -> Result<(), GzError> {
+    let (meta, len1, len2) = {
+        let mut br = BufReader::with_capacity(1 << 20, &mut f);
+        let h = container::read_paired_header(&mut br)?;
+        // 头部已消费；后续从当前文件位置继续读子容器。
+        let pos = br.stream_position()?;
+        drop(br);
+        f.seek(SeekFrom::Start(pos))?;
+        h
+    };
+    let mode = if a.plain_text { OutMode::Plain } else { OutMode::Gzip };
+    let gzip = mode == OutMode::Gzip;
+    let (o1, o2) = match &a.output {
+        Some(base) => {
+            let b = base.to_string_lossy().to_string();
+            let b = b.strip_suffix(".grz").map(|s| s.to_string()).unwrap_or(b);
+            (
+                PathBuf::from(out_name_for(&format!("{b}_1"), mode)),
+                PathBuf::from(out_name_for(&format!("{b}_2"), mode)),
+            )
+        }
+        None => (
+            PathBuf::from(out_name_for(&meta.name1, mode)),
+            PathBuf::from(out_name_for(&meta.name2, mode)),
+        ),
+    };
+    let mut br = BufReader::with_capacity(1 << 20, &mut f);
+    let mut w1 = open_write(&o1, a.force)?;
+    let r1 = (&mut br).take(len1 as u64);
+    container::decompress_parallel(r1, &mut w1, None, a.threads, a.level, gzip)?;
+    let mut w2 = open_write(&o2, a.force)?;
+    let r2 = (&mut br).take(len2 as u64);
+    container::decompress_parallel(r2, &mut w2, None, a.threads, a.level, gzip)?;
+    eprintln!("gz: paired 流式解压 -> {} , {}", o1.display(), o2.display());
+    Ok(())
+}
+
+fn cmd_verify(a: &VerifyArgs, quiet: bool) -> anyhow::Result<()> {
+    let container = read_container(&a.input).map_err(anyhow::Error::from)?;
+    let reference = a
+        .reference
+        .as_ref()
+        .map(|p| load_reference(p).map(Arc::new))
+        .transpose()
+        .map_err(anyhow::Error::from)?;
+    let r = container::verify_with(&container, reference).map_err(anyhow::Error::from)?;
+    if !quiet {
+        println!(
+            "OK: {} 个 VBlock / {} 个 Section, 原始 {} 字节, {} 条记录 —— 全部校验通过",
+            r.vblocks, r.sections, r.original_size, r.record_count
+        );
+    }
+    Ok(())
+}
+
+fn cmd_info(a: &InfoArgs) -> anyhow::Result<()> {
+    let container = read_container(&a.input).map_err(anyhow::Error::from)?;
+    let m = container::info(&container).map_err(anyhow::Error::from)?;
+    println!("Type            : {}", m.format);
+    println!("Original name   : {}", if m.orig_name.is_empty() { "-" } else { &m.orig_name });
+    println!("Created by      : {}", m.created_by);
+    println!("Codec version   : {}", m.codec_version);
+    println!("VBlock size     : {} bytes", m.vblock_bytes);
+    println!("VBlocks         : {}", m.vblocks);
+    println!("Records         : {}", m.record_count);
+    println!("Original size   : {}", m.original_size);
+    println!("Compressed size : {}", m.compressed_size);
+    println!("Factor          : {:.2}x", m.ratio);
+    println!("File checksum   : {:016x}", m.file_checksum);
+    if !m.section_breakdown.is_empty() {
+        println!("\n首个 VBlock 的 Section 分解 (kind / codec / compressor / recon / comp):");
+        for (kind, codec, comp, recon, csize) in &m.section_breakdown {
+            println!("  #{kind}  {codec:<8} {comp:<7} {recon:>10} -> {csize:>10}");
+        }
+    }
+    Ok(())
+}
+
+// ------------------------- paired-end FASTQ -------------------------
+
+/// 去掉 `.gz` 与 FASTQ 扩展名，得到用于配对判断的 core 名（mate 标记位于扩展名之前）。
+fn core_name(s: &str) -> String {
+    let mut t = s.trim_end_matches(".gz");
+    for e in [".fastq", ".fq", ".fasta", ".fa"] {
+        if let Some(x) = t.strip_suffix(e) {
+            t = x;
+            break;
+        }
+    }
+    t.to_string()
+}
+
+/// 判断两个文件名是否符合常见 paired-end 命名约定（共享前缀 + _1/_2 或 _R1/_R2）。
+fn is_paired_names(n1: &str, n2: &str) -> bool {
+    let a = core_name(n1);
+    let b = core_name(n2);
+    for (x, y) in [("_1", "_2"), ("_R1", "_R2"), ("_r1", "_r2"), (".1", ".2")] {
+        if let (Some(pa), Some(pb)) = (a.strip_suffix(x), b.strip_suffix(y)) {
+            if pa == pb {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// 去掉 mate 标记得到公共前缀；无标记则回退 `<core>_paired`。
+fn paired_base_name(n1: &str) -> String {
+    let a = core_name(n1);
+    for x in ["_1", "_2", "_R1", "_R2", "_r1", "_r2", ".1", ".2"] {
+        if let Some(p) = a.strip_suffix(x) {
+            return p.to_string();
+        }
+    }
+    format!("{a}_paired")
+}
+
+fn cmd_compress_paired(a: &CompressArgs, quiet: bool) -> Result<(), GzError> {
+    let r2 = a
+        .input2
+        .as_ref()
+        .ok_or_else(|| GzError::UnsupportedFormat("--paired 需要第二个输入 (R2)".into()))?;
+    let (fmt1, kind1) = pick_format(&a.input, a.format.as_deref(), None)?;
+    if fmt1.format_id() != container::FORMAT_FASTQ {
+        return Err(GzError::UnsupportedFormat("paired 目前仅支持 FASTQ".into()));
+    }
+    let (fmt2, kind2) = pick_format(r2, a.format.as_deref(), None)?;
+    if fmt2.format_id() != container::FORMAT_FASTQ {
+        return Err(GzError::UnsupportedFormat("paired 目前仅支持 FASTQ".into()));
+    }
+    let name1 = a.input.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+    let name2 = r2.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+    if !is_paired_names(&name1, &name2) {
+        eprintln!("gz: 警告：文件名不符合 _1/_2 配对约定: {name1} / {name2}");
+    }
+
+    let strategy = Strategy::parse(&a.compressor)?;
+    let opts = CompressOptions {
+        vblock_bytes: (a.vblock_mb.max(0.001) * 1024.0 * 1024.0) as usize,
+        strategy,
+        level: a.level,
+        threads: a.threads,
+        checksum: !a.no_checksum,
+        reference: None,
+    };
+    let out_path = match &a.output {
+        Some(p) => p.clone(),
+        None if a.input.as_os_str() == "-" => {
+            return Err(GzError::UnsupportedFormat("paired 不支持 stdin".into()))
+        }
+        None => PathBuf::from(format!("{}.grz", paired_base_name(&name1))),
+    };
+
+    // 流式：不把明文读入内存；输出需可 seek（回填 len/crc），不支持 stdout。
+    if out_path.exists() && !a.force {
+        return Err(GzError::OutputExists(out_path.display().to_string()));
+    }
+    let f = File::create(&out_path).map_err(|e| {
+        GzError::Io(std::io::Error::new(e.kind(), format!("{}: {e}", out_path.display())))
+    })?;
+    let r1 = open_input(&a.input, kind1)?;
+    let r2 = open_input(r2, kind2)?;
+    let ps = container::compress_paired_stream(r1, r2, f, fmt1.as_ref(), &opts, &name1, &name2)?;
+
+    if !quiet {
+        let total_in = ps.r1.original_size + ps.r2.original_size;
+        let total_out = ps.r1.compressed_size + ps.r2.compressed_size;
+        let ratio = if total_out == 0 { 0.0 } else { total_in as f64 / total_out as f64 };
+        eprintln!(
+            "已压缩 paired [{} + {}] -> {}  ({} -> {} 字节, {:.2}x, R1 {} 记录 / R2 {} 记录)",
+            name1,
+            name2,
+            out_path.display(),
+            total_in,
+            total_out,
+            ratio,
+            ps.r1.record_count,
+            ps.r2.record_count
+        );
+    }
+    Ok(())
+}
+
+fn cmd_decompress_paired(buf: &[u8], a: &DecompressArgs) -> Result<(), GzError> {
+    let (meta, g1, g2) = container::decompress_paired(buf)?;
+    let mode = if a.plain_text { OutMode::Plain } else { OutMode::Gzip };
+    let gzip = mode == OutMode::Gzip;
+
+    let (o1, o2) = match &a.output {
+        Some(base) => {
+            let b = base.to_string_lossy().to_string();
+            let b = b.strip_suffix(".grz").map(|s| s.to_string()).unwrap_or(b);
+            (
+                PathBuf::from(out_name_for(&format!("{b}_1"), mode)),
+                PathBuf::from(out_name_for(&format!("{b}_2"), mode)),
+            )
+        }
+        None => (
+            PathBuf::from(out_name_for(&meta.name1, mode)),
+            PathBuf::from(out_name_for(&meta.name2, mode)),
+        ),
+    };
+
+    let mut w1 = open_write(&o1, a.force)?;
+    container::decompress_parallel(&g1[..], &mut w1, None, a.threads, a.level, gzip)?;
+    let mut w2 = open_write(&o2, a.force)?;
+    container::decompress_parallel(&g2[..], &mut w2, None, a.threads, a.level, gzip)?;
+    eprintln!("gz: paired 解压 -> {} , {}", o1.display(), o2.display());
+    Ok(())
+}
+
+fn out_name_for(name: &str, mode: OutMode) -> String {
+    match mode {
+        OutMode::Gzip => {
+            if name.ends_with(".gz") {
+                name.to_string()
+            } else {
+                format!("{name}.gz")
+            }
+        }
+        OutMode::Plain => {
+            name.strip_suffix(".gz").map(|s| s.to_string()).unwrap_or_else(|| name.to_string())
+        }
+        OutMode::Bgzf => name.to_string(),
+    }
+}

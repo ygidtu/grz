@@ -1,0 +1,3 @@
+# Clippy 配置。msrv 设为项目支持的最低 Rust 版本，
+# 使 clippy 不会建议高于该版本的 API。
+msrv = "1.74"

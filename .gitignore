@@ -1,0 +1,20 @@
+# 构建产物
+/target
+
+# 数据与测试产物
+*.grz
+*.proptest-regressions
+
+# 日志与临时文件
+*.log
+*.tmp
+*.bak
+*.swp
+*~
+.DS_Store
+
+# IDE / 编辑器
+.idea/
+.vscode/
+
+# 说明：本项目含可执行二进制 (gz)，按 Cargo 惯例保留 Cargo.lock（不忽略）。
