@@ -1,0 +1,163 @@
+# genozip-rs（教学/研究用基因组压缩器）
+
+用 Rust 实现、可独立运行的基因组数据压缩/解压工具，同时提供库接口。**同时正式支持 VCF、BAM、SAM、FASTQ 四种格式**（无优先级之分）。
+
+借鉴 [Genozip](https://genozip.com) 论文与 CLI 的**核心思想**：
+> 文件 → VBlock 分块 → 每字段一个 Section（列式转置）→ 字段级专用 coder（可逆变换）→ 通用块压缩 → 分块摘要校验 → Footer 索引；
+> 并实现 **PBWT 式基因型编码**、**rayon 并行分块**、**流式 I/O**、**criterion 基准**。
+
+## 许可与差异声明（重要）
+- 当前目录的 `genozip` 二进制是 **Genozip Limited 商业许可**（"Patent pending"，需激活）。本项目**不复制其源码、不做字节兼容、不实现任何激活/许可证/网络校验**。
+- 容器格式 `.grz` 为**原创**（见 [`docs/FORMAT.md`](docs/FORMAT.md)），与 Genozip **不二进制兼容**；对文本格式保证**字节级**往返，对 BAM 保证**语义级**往返（关键字段一致，BGZF 块边界可不同）。
+- 仅用于学习研究。
+
+## 支持格式与输入
+| 格式 | 输入扩展名 | 往返保证 |
+|------|-----------|----------|
+| FASTQ | `.fastq` `.fq` `.fastq.gz` `.fq.gz` | 字节级 |
+| SAM | `.sam` | 字节级 |
+| BAM | `.bam`（BGZF） | **原始 BAM 字节级**（`bgzip -d` 逐字节一致；输出为合法 BGZF，块边界可能与原文件不同） |
+| VCF | `.vcf` `.vcf.gz` | 字节级 |
+
+## 安装与构建
+```bash
+cargo build --release          # 生成 target/release/gz
+cargo test                     # 单元 + 集成 + 属性测试
+cargo bench --bench genomics   # criterion 基准（--quick 更快）
+```
+跨平台：Linux x86_64 / macOS arm64 / Windows x86_64。压缩后端含纯 Rust（brotli/lz4/flate2）与 C 加速（**libdeflate** 加速 deflate、**zstd** 内含 FSE/HUF 熵编码）；后者需 C 工具链（`cc`/`gcc`）。
+
+## 使用
+```bash
+gz compress <in> [-o out] [-f] [--format fastq|sam|bam|vcf]
+              [--vblock-mb F] [--compressor auto|stored|flate|brotli|lz4|zstd]
+              [--level N] [--threads T] [--no-checksum] [--reference ref.fa]
+gz compress --paired <R1> <R2> [-o out.grz]   # paired-end FASTQ 打包为单个 .grz
+gz decompress <in.grz> [-o out] [-f] [--keep-name] [--reference ref.fa]
+              [-p|--plain-text] [--threads T] [--level L]   # 默认输出 gzip；-p 纯文本；并行解压
+gz verify <in.grz> [--reference ref.fa]
+gz info <in.grz>
+```
+
+### 解压输出格式（默认 gzip）
+- **默认**：文本格式（FASTQ/SAM/VCF）解压输出 **gzip 压缩**；仅显式 `-p/--plain-text` 才输出**未压缩纯文本**。BAM 始终输出 **BGZF**（`.bam`），`-p` 对其无效（会打印提示）。
+- **输出扩展名**：默认 gzip → 以 `.gz` 结尾；`-p` → 去掉 `.gz`；BAM → `.bam`。
+- **命名规则**（未给 `-o` 时）：取容器内记录的原始名（`--keep-name`）或“输入去掉 `.grz`”，再按模式调整扩展名。
+  - `a.fastq.grz` 默认 → `a.fastq.gz`；`-p` → `a.fastq`。
+  - `a.fastq.gz.grz` 默认 → `a.fastq.gz`；`-p` → `a.fastq`。
+- **给定 `-o`**：路径按字面使用；编码仍由默认(gzip)/`-p`(plain) 决定。
+- **覆盖**：输出已存在需 `-f`，否则报错退出码 1。
+- **输入处理**：`.fastq` 与 `.fastq.gz` 在压缩时都先得到纯文本 FASTQ 存入容器；解压时再按上述模式决定输出 gzip 或纯文本。
+- **错误处理**：输入不存在/不可读 → 退出码 3；容器损坏/校验失败 → 退出码 2；输出已存在 → 退出码 1；参数错误 → 64。
+
+示例（前后对比）：
+```bash
+# 旧行为：默认解压为纯文本
+gz decompress a.fastq.grz -o a.fastq            # 纯文本
+
+# 新行为：默认解压为 gzip；要纯文本需 -p
+gz decompress a.fastq.grz                       # -> a.fastq.gz（gzip）
+gz decompress a.fastq.grz -p                    # -> a.fastq（纯文本）
+gz decompress a.fastq.gz.grz                    # -> a.fastq.gz（gzip）
+gz decompress a.fastq.gz.grz -p                 # -> a.fastq（纯文本）
+```
+示例：
+```bash
+gz compress sample.vcf --threads 8            # -> sample.vcf.grz
+gz compress sample.bam --compressor flate -3  # BAM: BGZF 解码→列式转置→压缩
+cat sample.fq | gz compress - --format fastq -o -   # 流式管道
+
+# 解压：文本默认输出 gzip；-p 才输出纯文本
+gz decompress sample.fq.grz                   # -> sample.fq.gz（gzip，默认）
+gz decompress sample.fq.grz -p                # -> sample.fq（纯文本）
+gz decompress sample.vcf.grz -o sample.vcf.gz # 显式命名（内容仍为 gzip）
+gz decompress sample.bam.grz -o sample.bam    # BAM 恒为 BGZF .bam（-p 无效）
+
+gz info sample.vcf.grz                        # 元数据 + 首个 VBlock 的 Section 分解
+
+# 参考差分（ART）+ gpos：比对到参考的 BAM 只存与参考的错配，进一步压缩
+gz compress sample.bam --reference ref.fa -o sample.art.grz
+gz decompress sample.art.grz --reference ref.fa -o sample.bam   # 需同一参考（摘要校验）
+gz verify sample.art.grz --reference ref.fa
+```
+
+### 参考差分（ART）与 gpos
+- **gpos**：BAM 的 `POS/REFID/NEXT_POS` 列用 zigzag-varint 前向差分（相邻坐标差很小），显著压缩。
+- **ART**：提供 `--reference ref.fa` 时，**BAM/SAM** 的 `SEQ` 只存“与参考的错配 + 插入/软剪碱基”，解压时用参考重建。参考以 `xxh3` 摘要绑定到容器（**不内嵌参考本体**，避免容器膨胀），用错/缺参考会报错（退出码 2）。实测（读段取自参考的 20k×100bp）：BAM 3.01x → **3.28x**；SAM 6.69x → **38.6x**（SEQ 段压缩后 −99.7%），且原始字节级还原。
+
+## 库 API
+```rust
+use genozip_rs::parse::{vcf, sam, bam};
+use genozip_rs::pbwt::{self, MissingPolicy};
+
+let vcf = vcf::parse_vcf(&bytes)?;                 // 或 parse_vcf_parallel(&bytes, block)
+let sam = sam::parse_sam(&bytes)?;                 // 或 parse_sam_parallel
+let bam = bam::parse_bam(&bgzf_bytes)?;            // 或 parse_bam_parallel（含 BGZF 流处理）
+
+let mat = pbwt::build_genotype_matrix(&vcf, MissingPolicy::Fill(0))?; // 或 *_parallel（按样本并行）
+let enc = pbwt::encode_pbwt(&mat);                 // 前缀数组 + 排序列 + 单倍型顺序
+let back = pbwt::decode_pbwt(&enc);                // 还原矩阵
+```
+容器：`container::{compress_stream, decompress_stream, verify, info, CompressOptions}`。
+
+## PBWT 约定
+- 二倍体：每样本 2 条单倍型。phased `a|b` 保留顺序；unphased `a/b` 升序规范化（`0/1`≡`1/0`）。
+- 缺失 `.`：`MissingPolicy::Fill(d)` 填充默认等位基因，或 `Sentinel` 用哨兵值参与排序。
+- 多倍体取前两个等位基因（本项目限制，已在文档注明）。
+
+## 性能（本机 Linux x86_64, 8 线程，详见 [`docs/PERF_REPORT.md`](docs/PERF_REPORT.md)）
+| 格式 | 压缩率 | 压缩吞吐 | 解压吞吐 | 峰值RSS |
+|------|-------:|---------:|---------:|--------:|
+| VCF | 7.28x | ~21 MiB/s(auto)/~78(flate3) | ~65 MiB/s | 13–60 MB |
+| FASTQ | 2.31x | ~54 MiB/s | ~93 MiB/s | 61–94 MB |
+| SAM | 2.43x | ~23 MiB/s | ~68 MiB/s | 43–54 MB |
+| BAM | 2.03x(对原始) | ~16 MiB/s | ~17 MiB/s | 44–54 MB |
+
+并行：矩阵构建 ≈2.9x；解析 1→8 线程 ≈2.6x（亚线性，受分配/带宽限制）。流式处理使峰值内存与文件大小解耦（≈`threads×vblock_bytes`）。
+
+**解压并行化 + libdeflate gzip**：`decompress_parallel` 并行解码 VBlock + 并行 gzip（multi-member，gzip 后端用 **libdeflate**）。真实 808MB FASTQ 容器（明文 6.6GB）实测：串行(miniz) 517s → 并行(miniz) 173s → **并行(libdeflate) 60s**（level 6，端到端 **8.6×**）；level 1 时 34s → 30s。纯解码吞吐 152 → 433 MiB/s。输出 gzip 可被 `gunzip`/`zcat` 正常读取，明文与串行字节级一致。
+
+**压缩器扩展（选项2/4）**：`--compressor` 新增 `zstd`（内含 FSE/tANS + HUF 熵编码），`flate` 后端换 **libdeflate**（raw deflate，输出仍由 flate2 解压，向后兼容）。真实 31 MB FASTQ（level 6）单流对比：Flate(libdeflate) 36 MiB/s 压缩 / 171 MiB/s 解压 / 6.46x；**Zstd 25 MiB/s 压缩 / 562 MiB/s 解压 / 6.61x**；Brotli 6.9 / 141 / 7.42x；Lz4 324 / 731 / 3.62x。容器级 `--compressor zstd` 33 MB FASTQ → **8.36x**（vs flate 7.92x），解压 0.27 s。`auto` 已纳入 zstd 择优。
+
+> “与原版 Genozip 相当”的相对指标需授权 Genozip 基线才能测得；本仓库提供可复现的**绝对**指标与 A/B 方法学（`scripts/`）。
+
+## 测试与数据
+```bash
+cargo test                                   # 56 项：单元/集成/属性/并行=串行/损坏检测/端到端
+cargo run --release --example gen_data -- /tmp/data 20261014   # 可复现样本生成
+./scripts/perf_report.sh /tmp/perf 8         # 一键端到端性能报告
+./scripts/bench.sh --quick                   # criterion
+```
+
+## 模块
+| 模块 | 职责 |
+|------|------|
+| `main.rs` | CLI（clap）：compress/decompress/verify/info、退出码、日志 |
+| `container.rs` | 自研 .grz 流式读写 + rayon 并行分块 + 三级校验 + 元数据 |
+| `parse/` | `FormatCodec` trait；`fastq/sam/vcf/bam` 解析、列式转置、并行解析、BGZF |
+| `coder.rs` | 字段级可逆变换（raw/delta/acgt2bit） |
+| `compress.rs` | 通用块压缩（stored/flate/brotli/lz4 + auto 择优） |
+| `pbwt.rs` | 单倍型矩阵 + PBWT 前缀数组编码/解码 + 缺失策略 + 并行 |
+| `synth.rs` | 固定 seed 合成数据（VCF/SAM/BAM/FASTQ） |
+| `varint.rs` / `error.rs` | 变长整数 / 错误与退出码 |
+
+## 已知限制
+- BAM 往返为**原始 BAM 字节级**一致（含 bin、tag、SEQ 4-bit 填充 nibble）；输出的 `.bam` 是合法 BGZF，但压缩块边界可能与原文件不同（任何再压缩的固有性质，与 Genozip 一致）。
+- ART 差分要求解压时提供**同一参考**（容器存参考 `xxh3` 摘要并校验）。
+- 文本格式要求规范换行（记录以 `\n` 分隔；末尾换行可选，已按 `original_size` 处理）。
+- PBWT 跨站点存在依赖，编码本身以串行排序为主；并行用于矩阵构建与（大 k）排序。
+- 未实现 Genozip 的 `--deep/--bamass`（FASTQ↔BAM 联合压缩）。
+
+## 贡献
+
+欢迎提交 issue 与 PR。贡献前请阅读 [`CONTRIBUTING.md`](CONTRIBUTING.md)，并确保本地通过：
+
+```bash
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+```
+
+## 许可证
+
+本项目采用 [MIT License](LICENSE)。`genozip-rs` 是独立的教学/研究实现：不复制 Genozip（Genozip Limited 商业许可）源码、不做字节兼容、不实现任何激活/许可证/网络校验。
