@@ -19,6 +19,8 @@ HEADER | VBLOCK* | FOOTER
 | codec_version | u16 | 编码层版本（当前 1） |
 | ref_present | u8 | 1=使用了参考（ART 差分），0=否 |
 | ref_digest | u64 | 参考内容 `xxh3_64` 摘要（解压时校验，防止用错参考） |
+| embed_ref | u8 | **v3**：1=参考已内嵌于容器（解压无需外部 `--reference`），0=否 |
+| ref_comp_len | u64 | **v3**：内嵌参考 blob 字节数（`embed_ref=1` 时该 blob 紧随 header 之后、首个 VBlock 之前，为 zstd 压缩的 FASTA） |
 | created_by_len | u16 | 创建者字符串长度 |
 | created_by | char[] | 如 `genozip-rs 0.1.0` |
 | header_crc32 | u32 | 覆盖以上所有头部字节 |
@@ -100,7 +102,8 @@ GRNZP | ver u16 | n1len u16 | name1 | n2len u16 | name2 | len1 u64 | len2 u64 | 
 ## 9. SAM ART（参考差分扩展到 SAM）
 - 与 BAM 一致：提供 `--reference` 时，`SEQ`（kind=40）段改为差分 blob：`mode(1B)`；`mode=1`：`varint(l_seq), varint(nmis), (varint(idx), base)*`；`mode=0`：`varint(l_seq), ascii`（未比对/无该 contig 回退字面）。
 - SAM `POS` 为 1-based，映射参考 0-based；CIGAR `M/=/X` 取参考碱基，`I/S` 存哨兵，`D/N` 推进参考坐标。
-- 参考**不内嵌**容器（仅存 `ref_present`+`ref_digest`），解压需同一参考（`NeedsReference` 错误，退出码 2），避免大参考导致容器膨胀。
+- 默认参考**不内嵌**容器（仅存 `ref_present`+`ref_digest`），解压需同一参考（`NeedsReference` 错误，退出码 2），避免大参考导致容器膨胀。
+- **v3 `--embed-reference`**：可选把参考 FASTA（经 zstd 压缩）内嵌进容器（`embed_ref=1` + `ref_comp_len` + blob，位于 header 之后、首个 VBlock 之前），解压时自动恢复、**无需外部 `--reference`**，实现自包含；代价是容器增大（约参考的 zstd 压缩体积）。reader 按 `format_version` 兼容 v2（无 embed 字段）。
 
 ## 10. 并行解压（`decompress_parallel`）
 - 顺序读取 VBlock 压缩字节 → rayon **并行解码**（section crc32 + vblock xxh3 校验）→ 按序写出。

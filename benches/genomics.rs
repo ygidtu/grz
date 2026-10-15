@@ -124,6 +124,7 @@ fn bench_container(c: &mut Criterion) {
             threads: 0,
             checksum: true,
             reference: None,
+            embed_reference: false,
         };
         g.bench_function(BenchmarkId::new("vcf_flate", name), |b| {
             b.iter(|| container::compress(black_box(&raw), &Vcf, &opts).unwrap())

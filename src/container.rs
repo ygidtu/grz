@@ -15,7 +15,7 @@ use xxhash_rust::xxh3::Xxh3;
 pub const MAGIC: &[u8; 4] = b"GRNZ";
 pub const VB_MAGIC: &[u8; 4] = b"VB01";
 pub const FT_MAGIC: &[u8; 4] = b"GFTR";
-pub const FORMAT_VERSION: u16 = 2;
+pub const FORMAT_VERSION: u16 = 3;
 pub const CODEC_VERSION: u16 = 1;
 
 pub const FORMAT_FASTQ: u8 = 1;
@@ -96,6 +96,8 @@ pub struct CompressOptions {
     pub checksum: bool,
     /// 参考基因组（用于 BAM/SAM 的 ART 差分编码）。
     pub reference: Option<std::sync::Arc<crate::reference::Reference>>,
+    /// 是否把参考（zstd 压缩后的 FASTA）内嵌进容器；解压时无需外部 `--reference`。
+    pub embed_reference: bool,
 }
 impl Default for CompressOptions {
     fn default() -> Self {
@@ -106,6 +108,7 @@ impl Default for CompressOptions {
             threads: 0, // 0 = rayon 默认线程数
             checksum: true,
             reference: None,
+            embed_reference: false,
         }
     }
 }
@@ -229,16 +232,29 @@ pub fn compress_stream<R: Read, W: Write>(
     };
     head.push(ref_present);
     put_u64(&mut head, ref_digest);
+    // v3：可选内嵌参考（zstd 压缩的 FASTA），解压时无需外部 --reference。
+    let embed = opts.reference.is_some() && opts.embed_reference;
+    let ref_blob: Vec<u8> = if embed {
+        let fasta = opts.reference.as_ref().unwrap().to_fasta();
+        Compressor::Zstd.encode(&fasta, opts.level)?
+    } else {
+        Vec::new()
+    };
+    head.push(if embed { 1u8 } else { 0u8 });
+    put_u64(&mut head, ref_blob.len() as u64);
     put_u16(&mut head, created_by.len() as u16);
     head.extend_from_slice(created_by.as_bytes());
     let hc = crc32(&head);
     put_u32(&mut head, hc);
     writer.write_all(&head)?;
+    if embed {
+        writer.write_all(&ref_blob)?;
+    }
 
     let mut stats = Stats::default();
     let mut file_hash = Xxh3::new();
     let mut index: Vec<(u64, u64, u32, u64)> = Vec::new();
-    let mut out_pos = head.len() as u64;
+    let mut out_pos = head.len() as u64 + ref_blob.len() as u64;
 
     let pre = opts.vblock_bytes.saturating_add(1 << 16).min(1 << 26);
     let mut buf: Vec<u8> = Vec::with_capacity(pre);
@@ -344,7 +360,7 @@ pub fn parse_container(container: &[u8]) -> GzResult<ParsedContainer> {
     let mut c = Cursor::new(container);
     c.magic(MAGIC)?;
     let format_version = c.u16()?;
-    if format_version != FORMAT_VERSION {
+    if !(2..=FORMAT_VERSION).contains(&format_version) {
         return Err(GzError::InvalidFile(format!("不支持的格式版本 {format_version}")));
     }
     let format_id = c.u8()?;
@@ -353,6 +369,8 @@ pub fn parse_container(container: &[u8]) -> GzResult<ParsedContainer> {
     let codec_version = c.u16()?;
     let ref_present = c.u8()? != 0;
     let ref_digest = c.u64()?;
+    let (embed_ref, ref_comp_len) =
+        if format_version >= 3 { (c.u8()? != 0, c.u64()?) } else { (false, 0u64) };
     let cb_len = c.u16()? as usize;
     let created_by = String::from_utf8_lossy(c.take(cb_len)?).to_string();
     let header_crc = c.u32()?;
@@ -363,6 +381,10 @@ pub fn parse_container(container: &[u8]) -> GzResult<ParsedContainer> {
             expected: header_crc,
             actual: crc32(&container[..head_end]),
         });
+    }
+    if embed_ref {
+        // 跳过内嵌参考 blob（位于 header 之后、首个 VBlock 之前）。
+        c.take(ref_comp_len as usize)?;
     }
     let header =
         FileHeader { format_id, vblock_bytes, codec_version, ref_present, ref_digest, created_by };
@@ -471,7 +493,7 @@ pub fn decompress_stream<R: Read, W: Write>(
     }
     let format_version = rd_u16(&mut reader)?;
     head.extend_from_slice(&format_version.to_le_bytes());
-    if format_version != FORMAT_VERSION {
+    if !(2..=FORMAT_VERSION).contains(&format_version) {
         return Err(GzError::InvalidFile(format!("不支持的格式版本 {format_version}")));
     }
     let format_id = {
@@ -489,6 +511,15 @@ pub fn decompress_stream<R: Read, W: Write>(
     head.push(ref_present as u8);
     let ref_digest = rd_u64(&mut reader)?;
     head.extend_from_slice(&ref_digest.to_le_bytes());
+    let (embed_ref, ref_comp_len) = if format_version >= 3 {
+        let e = read_exact(&mut reader, 1)?[0] != 0;
+        head.push(e as u8);
+        let l = rd_u64(&mut reader)?;
+        head.extend_from_slice(&l.to_le_bytes());
+        (e, l)
+    } else {
+        (false, 0u64)
+    };
     let cb_len = rd_u16(&mut reader)? as usize;
     head.extend_from_slice(&(cb_len as u16).to_le_bytes());
     let cb = read_exact(&mut reader, cb_len)?;
@@ -502,14 +533,26 @@ pub fn decompress_stream<R: Read, W: Write>(
         });
     }
     let _ = String::from_utf8_lossy(&cb);
-    if ref_present {
-        let r = reference.as_ref().ok_or_else(|| {
-            GzError::NeedsReference("该 BAM 使用 ART 参考差分，解压需 --reference".into())
-        })?;
+    // 内嵌参考：从容器读取并解压构造 Reference（无需外部 --reference）；否则要求外部参考。
+    let reference = if embed_ref {
+        let blob = read_exact(&mut reader, ref_comp_len as usize)?;
+        let fasta = Compressor::Zstd.decode(&blob)?;
+        let r = std::sync::Arc::new(crate::reference::Reference::from_fasta(&fasta)?);
         if r.digest() != ref_digest {
             return Err(GzError::Integrity { expected: ref_digest, actual: r.digest() });
         }
-    }
+        Some(r)
+    } else {
+        if ref_present {
+            let r = reference.as_ref().ok_or_else(|| {
+                GzError::NeedsReference("该 BAM 使用 ART 参考差分，解压需 --reference".into())
+            })?;
+            if r.digest() != ref_digest {
+                return Err(GzError::Integrity { expected: ref_digest, actual: r.digest() });
+            }
+        }
+        reference
+    };
     let fmt = select_codec(format_id, ref_present, reference)?;
 
     let mut stats = Stats::default();
@@ -894,7 +937,7 @@ pub fn decompress_parallel<R: Read, W: Write>(
     }
     let format_version = rd_u16(&mut reader)?;
     head.extend_from_slice(&format_version.to_le_bytes());
-    if format_version != FORMAT_VERSION {
+    if !(2..=FORMAT_VERSION).contains(&format_version) {
         return Err(GzError::InvalidFile(format!("不支持的格式版本 {format_version}")));
     }
     let format_id = {
@@ -912,6 +955,15 @@ pub fn decompress_parallel<R: Read, W: Write>(
     head.push(ref_present as u8);
     let ref_digest = rd_u64(&mut reader)?;
     head.extend_from_slice(&ref_digest.to_le_bytes());
+    let (embed_ref, ref_comp_len) = if format_version >= 3 {
+        let e = read_exact(&mut reader, 1)?[0] != 0;
+        head.push(e as u8);
+        let l = rd_u64(&mut reader)?;
+        head.extend_from_slice(&l.to_le_bytes());
+        (e, l)
+    } else {
+        (false, 0u64)
+    };
     let cb_len = rd_u16(&mut reader)? as usize;
     head.extend_from_slice(&(cb_len as u16).to_le_bytes());
     let cb = read_exact(&mut reader, cb_len)?;
@@ -924,14 +976,26 @@ pub fn decompress_parallel<R: Read, W: Write>(
             actual: crc32(&head),
         });
     }
-    if ref_present {
-        let r = reference.as_ref().ok_or_else(|| {
-            GzError::NeedsReference("该文件使用 ART 参考差分，解压需 --reference".into())
-        })?;
+    // 内嵌参考：从容器读取并解压构造 Reference（无需外部 --reference）；否则要求外部参考。
+    let reference = if embed_ref {
+        let blob = read_exact(&mut reader, ref_comp_len as usize)?;
+        let fasta = Compressor::Zstd.decode(&blob)?;
+        let r = std::sync::Arc::new(crate::reference::Reference::from_fasta(&fasta)?);
         if r.digest() != ref_digest {
             return Err(GzError::Integrity { expected: ref_digest, actual: r.digest() });
         }
-    }
+        Some(r)
+    } else {
+        if ref_present {
+            let r = reference.as_ref().ok_or_else(|| {
+                GzError::NeedsReference("该文件使用 ART 参考差分，解压需 --reference".into())
+            })?;
+            if r.digest() != ref_digest {
+                return Err(GzError::Integrity { expected: ref_digest, actual: r.digest() });
+            }
+        }
+        reference
+    };
     let fmt = select_codec(format_id, ref_present, reference)?;
     let _ = (codec_version, vblock_bytes, flags);
 
@@ -1277,6 +1341,8 @@ pub struct HeaderInfo {
     pub codec_version: u16,
     pub ref_present: bool,
     pub ref_digest: u64,
+    pub embed_ref: bool,
+    pub ref_comp_len: u64,
     pub created_by: String,
 }
 
@@ -1286,7 +1352,7 @@ pub fn read_header<R: Read>(reader: &mut R) -> GzResult<HeaderInfo> {
         return Err(GzError::InvalidFile("魔数不符（非 .grz 文件）".into()));
     }
     let format_version = rd_u16(reader)?;
-    if format_version != FORMAT_VERSION {
+    if !(2..=FORMAT_VERSION).contains(&format_version) {
         return Err(GzError::InvalidFile(format!("不支持的格式版本 {format_version}")));
     }
     let format_id = read_exact(reader, 1)?[0];
@@ -1295,6 +1361,13 @@ pub fn read_header<R: Read>(reader: &mut R) -> GzResult<HeaderInfo> {
     let codec_version = rd_u16(reader)?;
     let ref_present = read_exact(reader, 1)?[0] != 0;
     let ref_digest = rd_u64(reader)?;
+    let (embed_ref, ref_comp_len) = if format_version >= 3 {
+        let e = read_exact(reader, 1)?[0] != 0;
+        let l = rd_u64(reader)?;
+        (e, l)
+    } else {
+        (false, 0u64)
+    };
     let cb_len = rd_u16(reader)? as usize;
     let cb = read_exact(reader, cb_len)?;
     let header_crc = rd_u32(reader)?;
@@ -1307,6 +1380,10 @@ pub fn read_header<R: Read>(reader: &mut R) -> GzResult<HeaderInfo> {
     hb.extend_from_slice(&codec_version.to_le_bytes());
     hb.push(ref_present as u8);
     hb.extend_from_slice(&ref_digest.to_le_bytes());
+    if format_version >= 3 {
+        hb.push(embed_ref as u8);
+        hb.extend_from_slice(&ref_comp_len.to_le_bytes());
+    }
     hb.extend_from_slice(&(cb_len as u16).to_le_bytes());
     hb.extend_from_slice(&cb);
     if crc32(&hb) != header_crc {
@@ -1322,6 +1399,8 @@ pub fn read_header<R: Read>(reader: &mut R) -> GzResult<HeaderInfo> {
         codec_version,
         ref_present,
         ref_digest,
+        embed_ref,
+        ref_comp_len,
         created_by: String::from_utf8_lossy(&cb).to_string(),
     })
 }

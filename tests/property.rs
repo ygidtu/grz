@@ -56,7 +56,7 @@ proptest! {
         let raw = build_raw(&records, trailing_nl);
         // vblock_kb==0 表示“单块”（用一个足够大的有限值，避免 usize::MAX 触发预分配溢出）。
         let vblock_bytes = if vblock_kb == 0 { 1usize << 40 } else { vblock_kb * 1024 };
-        let opts = CompressOptions { vblock_bytes, strategy: Strategy::Auto, level: 6, threads: 0, checksum: true, reference: None };
+        let opts = CompressOptions { vblock_bytes, strategy: Strategy::Auto, level: 6, threads: 0, checksum: true, reference: None, embed_reference: false };
         let c = container::compress(&raw, &Fastq, &opts).unwrap();
         let back = container::decompress(&c).unwrap();
         prop_assert_eq!(back, raw);

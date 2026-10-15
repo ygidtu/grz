@@ -30,6 +30,7 @@ fn opts(vblock_bytes: usize, strategy: Strategy) -> CompressOptions {
         threads: 0,
         checksum: true,
         reference: None,
+        embed_reference: false,
     }
 }
 

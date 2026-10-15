@@ -16,6 +16,7 @@ fn opts(vblock: usize) -> CompressOptions {
         threads: 0,
         checksum: true,
         reference: None,
+        embed_reference: false,
     }
 }
 
@@ -162,6 +163,7 @@ fn corrupt_container_detected() {
             threads: 0,
             checksum: true,
             reference: None,
+            embed_reference: false,
         },
     )
     .unwrap();
@@ -256,6 +258,7 @@ fn art_roundtrip_is_byte_exact_and_shrinks_seq() {
         threads: 0,
         checksum: true,
         reference: Some(reference.clone()),
+        embed_reference: false,
     };
     let c_art = container::compress(&raw, &BamWithRef::new(reference.clone()), &opts_ref).unwrap();
     assert!(
@@ -283,6 +286,7 @@ fn art_decompress_requires_reference() {
         threads: 0,
         checksum: true,
         reference: Some(reference.clone()),
+        embed_reference: false,
     };
     let c = container::compress(&raw, &BamWithRef::new(reference), &opts_ref).unwrap();
     // 不提供参考应报错
@@ -301,6 +305,7 @@ fn art_wrong_reference_detected() {
         threads: 0,
         checksum: true,
         reference: Some(reference.clone()),
+        embed_reference: false,
     };
     let c = container::compress(&raw, &BamWithRef::new(reference), &opts_ref).unwrap();
     // 用不同参考解压 → 摘要不符
@@ -373,6 +378,7 @@ fn sam_art_roundtrip_byte_exact_and_shrinks_seq() {
         threads: 0,
         checksum: true,
         reference: Some(reference.clone()),
+        embed_reference: false,
     };
     let c_art = container::compress(&sam, &SamWithRef::new(reference.clone()), &opts_ref).unwrap();
     assert!(
@@ -398,7 +404,31 @@ fn sam_art_decompress_requires_reference() {
         threads: 0,
         checksum: true,
         reference: Some(reference.clone()),
+        embed_reference: false,
     };
     let c = container::compress(&sam, &SamWithRef::new(reference), &opts_ref).unwrap();
     assert!(container::decompress(&c).is_err()); // 无参考应报错
+}
+
+#[test]
+fn art_embed_reference_roundtrip_without_external() {
+    // 内嵌参考：解压时不提供外部 --reference，应从容器自动恢复参考。
+    let (fasta, bgzf) = make_ref_match_bam(2000, 100);
+    let raw = bam::bgzf_decompress(&bgzf).unwrap();
+    let reference = Arc::new(Reference::from_fasta(&fasta).unwrap());
+    let opts_embed = CompressOptions {
+        vblock_bytes: 1 << 20,
+        strategy: Strategy::Auto,
+        level: 6,
+        threads: 0,
+        checksum: true,
+        reference: Some(reference.clone()),
+        embed_reference: true,
+    };
+    let c = container::compress(&raw, &BamWithRef::new(reference), &opts_embed).unwrap();
+    // decompress 传 None（无外部参考）应从内嵌 blob 自动构造并字节级还原
+    let back = container::decompress(&c).unwrap();
+    assert_eq!(back, raw, "内嵌参考解压应字节级还原原始 BAM");
+    // 内嵌参考经 zstd 压缩，容器仍应远小于原始 BAM
+    assert!(c.len() < raw.len(), "内嵌参考后容器应小于原始: {} vs {}", c.len(), raw.len());
 }

@@ -73,6 +73,22 @@ impl Reference {
     pub fn contig_len(&self, contig: usize) -> usize {
         self.contigs.get(contig).map(|(_, s)| s.len()).unwrap_or(0)
     }
+
+    /// 重建 FASTA 文本（用于 `--embed-reference` 内嵌）。重建后再 `from_fasta` 得到等价 contigs，
+    /// `digest()` 不变（摘要基于名称+长度+碱基，与换行/描述无关）。
+    pub fn to_fasta(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        for (name, seq) in &self.contigs {
+            out.push(b'>');
+            out.extend_from_slice(name.as_bytes());
+            out.push(b'\n');
+            for chunk in seq.chunks(60) {
+                out.extend_from_slice(chunk);
+                out.push(b'\n');
+            }
+        }
+        out
+    }
 }
 
 #[cfg(test)]

@@ -68,6 +68,9 @@ struct CompressArgs {
     /// 参考基因组 FASTA（BAM/SAM 启用 ART 差分编码）
     #[arg(long)]
     reference: Option<PathBuf>,
+    /// 把参考（zstd 压缩后的 FASTA）内嵌进 .grz；解压时无需再指定 --reference（需配合 --reference）
+    #[arg(long, requires = "reference")]
+    embed_reference: bool,
 }
 
 #[derive(clap::Args)]
@@ -291,6 +294,7 @@ fn cmd_compress(a: &CompressArgs, quiet: bool) -> anyhow::Result<()> {
         threads: a.threads,
         checksum: !a.no_checksum,
         reference: reference.clone(),
+        embed_reference: a.embed_reference,
     };
 
     let out_path = match &a.output {
@@ -652,6 +656,7 @@ fn cmd_compress_paired(a: &CompressArgs, quiet: bool) -> Result<(), GzError> {
         threads: a.threads,
         checksum: !a.no_checksum,
         reference: None,
+        embed_reference: false,
     };
     let out_path = match &a.output {
         Some(p) => p.clone(),

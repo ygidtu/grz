@@ -5,6 +5,9 @@
 
 ## [Unreleased]
 
+### Added
+- `--embed-reference`：ART 压缩时可选把参考 FASTA（zstd 压缩后）内嵌进 `.grz`，解压无需外部 `--reference`（自包含，便于分发）；`FORMAT_VERSION` 升到 3，reader 兼容 v2。
+
 ## [0.1.0]
 
 ### Added

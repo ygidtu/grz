@@ -31,7 +31,7 @@ cargo bench --bench genomics   # criterion 基准（--quick 更快）
 ```bash
 gz compress <in> [-o out] [-f] [--format fastq|sam|bam|vcf]
               [--vblock-mb F] [--compressor auto|stored|flate|brotli|lz4|zstd]
-              [--level N] [--threads T] [--no-checksum] [--reference ref.fa]
+              [--level N] [--threads T] [--no-checksum] [--reference ref.fa] [--embed-reference]
 gz compress --paired <R1> <R2> [-o out.grz]   # paired-end FASTQ 打包为单个 .grz
 gz decompress <in.grz> [-o out] [-f] [--keep-name] [--reference ref.fa]
               [-p|--plain-text] [--threads T] [--level L]   # 默认输出 gzip；-p 纯文本；并行解压
@@ -83,7 +83,8 @@ gz verify sample.art.grz --reference ref.fa
 
 ### 参考差分（ART）与 gpos
 - **gpos**：BAM 的 `POS/REFID/NEXT_POS` 列用 zigzag-varint 前向差分（相邻坐标差很小），显著压缩。
-- **ART**：提供 `--reference ref.fa` 时，**BAM/SAM** 的 `SEQ` 只存“与参考的错配 + 插入/软剪碱基”，解压时用参考重建。参考以 `xxh3` 摘要绑定到容器（**不内嵌参考本体**，避免容器膨胀），用错/缺参考会报错（退出码 2）。实测（读段取自参考的 20k×100bp）：BAM 3.01x → **3.28x**；SAM 6.69x → **38.6x**（SEQ 段压缩后 −99.7%），且原始字节级还原。
+- **ART**：提供 `--reference ref.fa` 时，**BAM/SAM** 的 `SEQ` 只存“与参考的错配 + 插入/软剪碱基”，解压时用参考重建。参考以 `xxh3` 摘要绑定到容器（**默认不内嵌参考本体**，避免容器膨胀），用错/缺参考会报错（退出码 2）。实测（读段取自参考的 20k×100bp）：BAM 3.01x → **3.28x**；SAM 6.69x → **38.6x**（SEQ 段压缩后 −99.7%），且原始字节级还原。
+- **内嵌参考（`--embed-reference`）**：`gz compress x.bam --reference ref.fa --embed-reference` 会把参考 FASTA（zstd 压缩）打包进 `.grz`，之后 `gz decompress x.bam.grz` **无需再指定 `--reference`**（自包含，便于分发）。代价是容器增大（约参考的 zstd 体积）；默认不内嵌以节省空间。
 
 ## 库 API
 ```rust

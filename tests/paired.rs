@@ -12,6 +12,7 @@ fn opts(vb: usize) -> CompressOptions {
         threads: 0,
         checksum: true,
         reference: None,
+        embed_reference: false,
     }
 }
 
