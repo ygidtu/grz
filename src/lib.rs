@@ -7,12 +7,14 @@
 //! - [`compress`] 通用块压缩（可插拔 + 择优）
 //! - [`parse`]    格式解析与列式转置（FASTQ 已实现；SAM/VCF 见计划）
 //! - [`container`] 自研 .grz 容器 + 压缩/解压/校验/元数据编排
+//! - [`progress`] 可选 IO 进度条（`-v` 启用，自动降级）
 pub mod coder;
 pub mod compress;
 pub mod container;
 pub mod error;
 pub mod parse;
 pub mod pbwt;
+pub mod progress;
 pub mod reference;
 pub mod synth;
 pub mod varint;

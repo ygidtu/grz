@@ -24,6 +24,7 @@ lz4_flex = "0.11"
 crc32fast = "1"
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 rayon = "1"
+libc = "0.2"
 libdeflater = "1.26.1"
 zstd = "0.14.2"
 

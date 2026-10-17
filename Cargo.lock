@@ -472,6 +472,7 @@ dependencies = [
  "crc32fast",
  "criterion",
  "flate2",
+ "libc",
  "libdeflater",
  "lz4_flex",
  "proptest",

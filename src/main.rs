@@ -6,6 +6,7 @@ use genozip_rs::container::{self, CompressOptions};
 use genozip_rs::error::{exit, GzError, GzResult};
 use genozip_rs::parse::bam::{self, BgzfReader, BgzfWriter};
 use genozip_rs::parse::FormatCodec;
+use genozip_rs::progress::IoProgress;
 use genozip_rs::reference::Reference;
 use std::fs::File;
 use std::io::{stdin, stdout, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
@@ -134,11 +135,13 @@ fn main() {
 }
 
 fn run(cli: &Cli) -> anyhow::Result<i32> {
+    // 进度条仅在 -v（且未 -q）时启用；默认模式不产生任何额外输出。
+    let show_progress = cli.verbose >= 1 && !cli.quiet;
     match &cli.cmd {
-        Cmd::Compress(a) => cmd_compress(a, cli.quiet).map(|_| exit::OK),
-        Cmd::Decompress(a) => cmd_decompress(a).map(|_| exit::OK),
-        Cmd::Verify(a) => cmd_verify(a, cli.quiet).map(|_| exit::OK),
-        Cmd::Info(a) => cmd_info(a).map(|_| exit::OK),
+        Cmd::Compress(a) => cmd_compress(a, cli.quiet, show_progress).map(|_| exit::OK),
+        Cmd::Decompress(a) => cmd_decompress(a, show_progress).map(|_| exit::OK),
+        Cmd::Verify(a) => cmd_verify(a, cli.quiet, show_progress).map(|_| exit::OK),
+        Cmd::Info(a) => cmd_info(a, show_progress).map(|_| exit::OK),
     }
 }
 
@@ -158,15 +161,31 @@ fn init_tracing(verbose: u8, quiet: bool) {
 
 // ------------------------- 输入/输出辅助 -------------------------
 
-fn read_container(path: &Path) -> GzResult<Vec<u8>> {
+/// 进度条标签：输入文件名（stdin 用 "stdin"）。
+fn input_label(path: &Path) -> String {
+    if path.as_os_str() == "-" {
+        "stdin".to_string()
+    } else {
+        path.file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| path.display().to_string())
+    }
+}
+
+fn read_container(path: &Path, prog: &IoProgress) -> GzResult<Vec<u8>> {
     if path.as_os_str() == "-" {
         let mut buf = Vec::new();
-        stdin().read_to_end(&mut buf).map_err(GzError::Io)?;
+        prog.wrap(stdin()).read_to_end(&mut buf).map_err(GzError::Io)?;
         Ok(buf)
     } else {
-        std::fs::read(path).map_err(|e| {
+        let f = File::open(path).map_err(|e| {
             GzError::Io(std::io::Error::new(e.kind(), format!("{}: {e}", path.display())))
-        })
+        })?;
+        let mut buf = Vec::new();
+        prog.wrap(f).read_to_end(&mut buf).map_err(|e| {
+            GzError::Io(std::io::Error::new(e.kind(), format!("{}: {e}", path.display())))
+        })?;
+        Ok(buf)
     }
 }
 
@@ -254,13 +273,18 @@ fn load_reference(path: &Path) -> GzResult<Reference> {
     Reference::from_fasta(&bytes)
 }
 
-fn open_input(path: &Path, kind: InputKind) -> GzResult<Box<dyn Read>> {
+fn open_input(path: &Path, kind: InputKind, prog: Option<&IoProgress>) -> GzResult<Box<dyn Read>> {
     let raw: Box<dyn Read> = if path.as_os_str() == "-" {
         Box::new(stdin())
     } else {
         Box::new(File::open(path).map_err(|e| {
             GzError::Io(std::io::Error::new(e.kind(), format!("{}: {e}", path.display())))
         })?)
+    };
+    // 进度统计原始输入文件字节（在解码层之下），保证与文件总大小一致。
+    let raw: Box<dyn Read> = match prog {
+        Some(p) => Box::new(p.wrap(raw)),
+        None => raw,
     };
     Ok(match kind {
         InputKind::Plain => raw,
@@ -271,9 +295,9 @@ fn open_input(path: &Path, kind: InputKind) -> GzResult<Box<dyn Read>> {
 
 // ------------------------- 子命令 -------------------------
 
-fn cmd_compress(a: &CompressArgs, quiet: bool) -> anyhow::Result<()> {
+fn cmd_compress(a: &CompressArgs, quiet: bool, show_progress: bool) -> anyhow::Result<()> {
     if a.paired {
-        return cmd_compress_paired(a, quiet).map_err(anyhow::Error::from);
+        return cmd_compress_paired(a, quiet, show_progress).map_err(anyhow::Error::from);
     }
     let reference = a
         .reference
@@ -283,7 +307,9 @@ fn cmd_compress(a: &CompressArgs, quiet: bool) -> anyhow::Result<()> {
         .map_err(anyhow::Error::from)?;
     let (fmt, kind) = pick_format(&a.input, a.format.as_deref(), reference.as_ref())
         .map_err(anyhow::Error::from)?;
-    let reader = open_input(&a.input, kind).map_err(anyhow::Error::from)?;
+    let prog =
+        IoProgress::for_input(&a.input, &format!("压缩 {}", input_label(&a.input)), show_progress);
+    let reader = open_input(&a.input, kind, Some(&prog)).map_err(anyhow::Error::from)?;
     let mut br = BufReader::with_capacity(1 << 20, reader);
 
     let strategy = Strategy::parse(&a.compressor).map_err(anyhow::Error::from)?;
@@ -310,8 +336,9 @@ fn cmd_compress(a: &CompressArgs, quiet: bool) -> anyhow::Result<()> {
         a.input.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
 
     let mut writer = open_write(&out_path, a.force).map_err(anyhow::Error::from)?;
-    let stats = container::compress_stream(&mut br, &mut writer, fmt.as_ref(), &opts, &orig_name)
-        .map_err(anyhow::Error::from)?;
+    let res = container::compress_stream(&mut br, &mut writer, fmt.as_ref(), &opts, &orig_name);
+    prog.finish();
+    let stats = res.map_err(anyhow::Error::from)?;
     writer.flush().map_err(anyhow::Error::from)?;
 
     if !quiet {
@@ -373,11 +400,13 @@ fn derive_out_path(input: &Path, orig_name: &str, keep_name: bool, mode: OutMode
     PathBuf::from(named)
 }
 
-fn cmd_decompress(a: &DecompressArgs) -> anyhow::Result<()> {
+fn cmd_decompress(a: &DecompressArgs, show_progress: bool) -> anyhow::Result<()> {
     // stdin 或 --keep-name（需 footer 内原始名）→ 全量缓冲路径。
     if a.input.as_os_str() == "-" || a.keep_name {
-        return cmd_decompress_buffered(a);
+        return cmd_decompress_buffered(a, show_progress);
     }
+    let prog =
+        IoProgress::for_input(&a.input, &format!("解压 {}", input_label(&a.input)), show_progress);
     // 文件输入：流式解压（峰值内存 ≈ threads×vblock，不再全量载入容器）。
     let mut f = File::open(&a.input).map_err(|e| {
         anyhow::Error::from(GzError::Io(std::io::Error::new(
@@ -389,7 +418,8 @@ fn cmd_decompress(a: &DecompressArgs) -> anyhow::Result<()> {
     let got = f.read(&mut m).map_err(anyhow::Error::from)?;
     f.seek(SeekFrom::Start(0)).map_err(anyhow::Error::from)?;
     if got == 5 && m == *container::PAIRED_MAGIC {
-        return cmd_decompress_paired_stream(f, a).map_err(anyhow::Error::from);
+        let res = cmd_decompress_paired_stream(f, a, prog);
+        return res.map_err(anyhow::Error::from);
     }
     let hdr = container::read_header(&mut f).map_err(anyhow::Error::from)?;
     f.seek(SeekFrom::Start(0)).map_err(anyhow::Error::from)?;
@@ -417,33 +447,45 @@ fn cmd_decompress(a: &DecompressArgs) -> anyhow::Result<()> {
         .map_err(anyhow::Error::from)?;
 
     let file_writer = open_write(&out_path, a.force).map_err(anyhow::Error::from)?;
-    let mut br = BufReader::with_capacity(1 << 20, f);
-    match mode {
+    let mut br = BufReader::with_capacity(1 << 20, prog.wrap(&mut f));
+    let res = match mode {
         OutMode::Bgzf => {
             let mut bw = BgzfWriter::new(file_writer);
             container::decompress_parallel(&mut br, &mut bw, reference, a.threads, a.level, false)
-                .map_err(anyhow::Error::from)?;
-            bw.finish().map_err(anyhow::Error::from)?;
+                .and_then(|_| bw.finish().map_err(GzError::Io))
+                .map(|_| ())
         }
         OutMode::Gzip => {
             let mut w = file_writer;
             container::decompress_parallel(&mut br, &mut w, reference, a.threads, a.level, true)
-                .map_err(anyhow::Error::from)?;
+                .map(|_| ())
         }
         OutMode::Plain => {
             let mut w = file_writer;
             container::decompress_parallel(&mut br, &mut w, reference, a.threads, a.level, false)
-                .map_err(anyhow::Error::from)?;
+                .map(|_| ())
         }
-    }
+    };
+    prog.finish();
+    res.map_err(anyhow::Error::from)?;
     Ok(())
 }
 
 /// 全量缓冲解压（stdin / --keep-name 回退路径）。
-fn cmd_decompress_buffered(a: &DecompressArgs) -> anyhow::Result<()> {
-    let container = read_container(&a.input).map_err(anyhow::Error::from)?;
+fn cmd_decompress_buffered(a: &DecompressArgs, show_progress: bool) -> anyhow::Result<()> {
+    let prog =
+        IoProgress::for_input(&a.input, &format!("解压 {}", input_label(&a.input)), show_progress);
+    let container = match read_container(&a.input, &prog) {
+        Ok(c) => c,
+        Err(e) => {
+            prog.finish();
+            return Err(anyhow::Error::from(e));
+        }
+    };
     if container.starts_with(container::PAIRED_MAGIC) {
-        return cmd_decompress_paired(&container, a).map_err(anyhow::Error::from);
+        let res = cmd_decompress_paired(&container, a);
+        prog.finish();
+        return res.map_err(anyhow::Error::from);
     }
     let parsed = container::parse_container(&container).map_err(anyhow::Error::from)?;
     let is_bam = parsed.header.format_id == container::FORMAT_BAM;
@@ -469,7 +511,7 @@ fn cmd_decompress_buffered(a: &DecompressArgs) -> anyhow::Result<()> {
         .transpose()
         .map_err(anyhow::Error::from)?;
     let file_writer = open_write(&out_path, a.force).map_err(anyhow::Error::from)?;
-    match mode {
+    let res = match mode {
         OutMode::Bgzf => {
             let mut bw = BgzfWriter::new(file_writer);
             container::decompress_parallel(
@@ -480,8 +522,8 @@ fn cmd_decompress_buffered(a: &DecompressArgs) -> anyhow::Result<()> {
                 a.level,
                 false,
             )
-            .map_err(anyhow::Error::from)?;
-            bw.finish().map_err(anyhow::Error::from)?;
+            .and_then(|_| bw.finish().map_err(GzError::Io))
+            .map(|_| ())
         }
         OutMode::Gzip => {
             let mut w = file_writer;
@@ -493,7 +535,7 @@ fn cmd_decompress_buffered(a: &DecompressArgs) -> anyhow::Result<()> {
                 a.level,
                 true,
             )
-            .map_err(anyhow::Error::from)?;
+            .map(|_| ())
         }
         OutMode::Plain => {
             let mut w = file_writer;
@@ -505,14 +547,20 @@ fn cmd_decompress_buffered(a: &DecompressArgs) -> anyhow::Result<()> {
                 a.level,
                 false,
             )
-            .map_err(anyhow::Error::from)?;
+            .map(|_| ())
         }
-    }
+    };
+    prog.finish();
+    res.map_err(anyhow::Error::from)?;
     Ok(())
 }
 
 /// paired 流式解压：读 paired 头部 → 用 take(len) 把两个子 .grz 分别喂给并行解压，不整体载入。
-fn cmd_decompress_paired_stream(mut f: File, a: &DecompressArgs) -> Result<(), GzError> {
+fn cmd_decompress_paired_stream(
+    mut f: File,
+    a: &DecompressArgs,
+    prog: IoProgress,
+) -> Result<(), GzError> {
     let (meta, len1, len2) = {
         let mut br = BufReader::with_capacity(1 << 20, &mut f);
         let h = container::read_paired_header(&mut br)?;
@@ -520,6 +568,8 @@ fn cmd_decompress_paired_stream(mut f: File, a: &DecompressArgs) -> Result<(), G
         let pos = br.stream_position()?;
         drop(br);
         f.seek(SeekFrom::Start(pos))?;
+        // 头部字节手动计入进度，保证 done 与文件总大小一致。
+        prog.add(pos as usize);
         h
     };
     let mode = if a.plain_text { OutMode::Plain } else { OutMode::Gzip };
@@ -538,26 +588,42 @@ fn cmd_decompress_paired_stream(mut f: File, a: &DecompressArgs) -> Result<(), G
             PathBuf::from(out_name_for(&meta.name2, mode)),
         ),
     };
-    let mut br = BufReader::with_capacity(1 << 20, &mut f);
+    let mut br = BufReader::with_capacity(1 << 20, prog.wrap(&mut f));
     let mut w1 = open_write(&o1, a.force)?;
     let r1 = (&mut br).take(len1 as u64);
-    container::decompress_parallel(r1, &mut w1, None, a.threads, a.level, gzip)?;
+    let res1 = container::decompress_parallel(r1, &mut w1, None, a.threads, a.level, gzip);
+    if let Err(e) = res1 {
+        prog.finish();
+        return Err(e);
+    }
     let mut w2 = open_write(&o2, a.force)?;
     let r2 = (&mut br).take(len2 as u64);
-    container::decompress_parallel(r2, &mut w2, None, a.threads, a.level, gzip)?;
+    let res2 = container::decompress_parallel(r2, &mut w2, None, a.threads, a.level, gzip);
+    prog.finish();
+    res2?;
     eprintln!("gz: paired 流式解压 -> {} , {}", o1.display(), o2.display());
     Ok(())
 }
 
-fn cmd_verify(a: &VerifyArgs, quiet: bool) -> anyhow::Result<()> {
-    let container = read_container(&a.input).map_err(anyhow::Error::from)?;
+fn cmd_verify(a: &VerifyArgs, quiet: bool, show_progress: bool) -> anyhow::Result<()> {
+    let prog =
+        IoProgress::for_input(&a.input, &format!("校验 {}", input_label(&a.input)), show_progress);
+    let container = match read_container(&a.input, &prog) {
+        Ok(c) => c,
+        Err(e) => {
+            prog.finish();
+            return Err(anyhow::Error::from(e));
+        }
+    };
     let reference = a
         .reference
         .as_ref()
         .map(|p| load_reference(p).map(Arc::new))
         .transpose()
         .map_err(anyhow::Error::from)?;
-    let r = container::verify_with(&container, reference).map_err(anyhow::Error::from)?;
+    let res = container::verify_with(&container, reference);
+    prog.finish();
+    let r = res.map_err(anyhow::Error::from)?;
     if !quiet {
         println!(
             "OK: {} 个 VBlock / {} 个 Section, 原始 {} 字节, {} 条记录 —— 全部校验通过",
@@ -567,8 +633,17 @@ fn cmd_verify(a: &VerifyArgs, quiet: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn cmd_info(a: &InfoArgs) -> anyhow::Result<()> {
-    let container = read_container(&a.input).map_err(anyhow::Error::from)?;
+fn cmd_info(a: &InfoArgs, show_progress: bool) -> anyhow::Result<()> {
+    let prog =
+        IoProgress::for_input(&a.input, &format!("读取 {}", input_label(&a.input)), show_progress);
+    let container = match read_container(&a.input, &prog) {
+        Ok(c) => c,
+        Err(e) => {
+            prog.finish();
+            return Err(anyhow::Error::from(e));
+        }
+    };
+    prog.finish();
     let m = container::info(&container).map_err(anyhow::Error::from)?;
     println!("Type            : {}", m.format);
     println!("Original name   : {}", if m.orig_name.is_empty() { "-" } else { &m.orig_name });
@@ -629,7 +704,7 @@ fn paired_base_name(n1: &str) -> String {
     format!("{a}_paired")
 }
 
-fn cmd_compress_paired(a: &CompressArgs, quiet: bool) -> Result<(), GzError> {
+fn cmd_compress_paired(a: &CompressArgs, quiet: bool, show_progress: bool) -> Result<(), GzError> {
     let r2 = a
         .input2
         .as_ref()
@@ -673,9 +748,16 @@ fn cmd_compress_paired(a: &CompressArgs, quiet: bool) -> Result<(), GzError> {
     let f = File::create(&out_path).map_err(|e| {
         GzError::Io(std::io::Error::new(e.kind(), format!("{}: {e}", out_path.display())))
     })?;
-    let r1 = open_input(&a.input, kind1)?;
-    let r2 = open_input(r2, kind2)?;
-    let ps = container::compress_paired_stream(r1, r2, f, fmt1.as_ref(), &opts, &name1, &name2)?;
+    let prog = IoProgress::for_inputs(
+        &[&a.input, r2],
+        &format!("压缩 paired {}", input_label(&a.input)),
+        show_progress,
+    );
+    let r1 = open_input(&a.input, kind1, Some(&prog))?;
+    let r2r = open_input(r2, kind2, Some(&prog))?;
+    let res = container::compress_paired_stream(r1, r2r, f, fmt1.as_ref(), &opts, &name1, &name2);
+    prog.finish();
+    let ps = res?;
 
     if !quiet {
         let total_in = ps.r1.original_size + ps.r2.original_size;

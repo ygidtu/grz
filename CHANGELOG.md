@@ -7,6 +7,7 @@
 
 ### Added
 - `--embed-reference`：ART 压缩时可选把参考 FASTA（zstd 压缩后）内嵌进 `.grz`，解压无需外部 `--reference`（自包含，便于分发）；`FORMAT_VERSION` 升到 3，reader 兼容 v2。
+- 可选 IO 进度条（`-v` 启用）：按输入文件总大小在 stderr 显示单行进度条（已处理/总字节、百分比、速率、ETA），宽度自适应终端，刷新 ≤10 次/秒；输入 <1MB、stderr 非 TTY 或总大小未知（stdin）时自动降级为仅输出最终统计。默认模式输出不变。
 
 ## [0.1.0]
 
