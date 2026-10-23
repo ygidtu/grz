@@ -27,6 +27,7 @@ rayon = "1"
 libc = "0.2"
 libdeflater = "1.26.1"
 zstd = "0.14.2"
+unicode-width = "0.2"
 
 [dev-dependencies]
 proptest = "1"

@@ -6,7 +6,7 @@ use genozip_rs::container::{self, CompressOptions};
 use genozip_rs::error::{exit, GzError, GzResult};
 use genozip_rs::parse::bam::{self, BgzfReader, BgzfWriter};
 use genozip_rs::parse::FormatCodec;
-use genozip_rs::progress::IoProgress;
+use genozip_rs::progress::{self, IoProgress};
 use genozip_rs::reference::Reference;
 use std::fs::File;
 use std::io::{stdin, stdout, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
@@ -124,7 +124,7 @@ fn main() {
     match run(&cli) {
         Ok(code) => std::process::exit(code),
         Err(e) => {
-            eprintln!("gz: {e}");
+            progress::eprintln_wrapped(&format!("gz: {e}"));
             let code = match e.downcast_ref::<GzError>() {
                 Some(ge) => ge.exit_code(),
                 None => exit::GENERAL_ERROR,
@@ -347,7 +347,7 @@ fn cmd_compress(a: &CompressArgs, quiet: bool, show_progress: bool) -> anyhow::R
         } else {
             stats.original_size as f64 / stats.compressed_size as f64
         };
-        eprintln!(
+        progress::eprintln_wrapped(&format!(
             "已压缩 {} -> {}  ({} -> {} 字节, {:.2}x, {} VBlock, {} 记录)",
             a.input.display(),
             out_path.display(),
@@ -356,7 +356,7 @@ fn cmd_compress(a: &CompressArgs, quiet: bool, show_progress: bool) -> anyhow::R
             ratio,
             stats.vblocks,
             stats.record_count
-        );
+        ));
     }
     Ok(())
 }
@@ -426,7 +426,7 @@ fn cmd_decompress(a: &DecompressArgs, show_progress: bool) -> anyhow::Result<()>
     let is_bam = hdr.format_id == container::FORMAT_BAM;
     let mode = if is_bam {
         if a.plain_text {
-            eprintln!("gz: 提示：BAM 输出始终为 BGZF，--plain-text 对其无效");
+            progress::eprintln_wrapped("gz: 提示：BAM 输出始终为 BGZF，--plain-text 对其无效");
         }
         OutMode::Bgzf
     } else if a.plain_text {
@@ -491,7 +491,7 @@ fn cmd_decompress_buffered(a: &DecompressArgs, show_progress: bool) -> anyhow::R
     let is_bam = parsed.header.format_id == container::FORMAT_BAM;
     let mode = if is_bam {
         if a.plain_text {
-            eprintln!("gz: 提示：BAM 输出始终为 BGZF，--plain-text 对其无效");
+            progress::eprintln_wrapped("gz: 提示：BAM 输出始终为 BGZF，--plain-text 对其无效");
         }
         OutMode::Bgzf
     } else if a.plain_text {
@@ -601,7 +601,11 @@ fn cmd_decompress_paired_stream(
     let res2 = container::decompress_parallel(r2, &mut w2, None, a.threads, a.level, gzip);
     prog.finish();
     res2?;
-    eprintln!("gz: paired 流式解压 -> {} , {}", o1.display(), o2.display());
+    progress::eprintln_wrapped(&format!(
+        "gz: paired 流式解压 -> {} , {}",
+        o1.display(),
+        o2.display()
+    ));
     Ok(())
 }
 
@@ -625,10 +629,10 @@ fn cmd_verify(a: &VerifyArgs, quiet: bool, show_progress: bool) -> anyhow::Resul
     prog.finish();
     let r = res.map_err(anyhow::Error::from)?;
     if !quiet {
-        println!(
+        progress::println_wrapped(&format!(
             "OK: {} 个 VBlock / {} 个 Section, 原始 {} 字节, {} 条记录 —— 全部校验通过",
             r.vblocks, r.sections, r.original_size, r.record_count
-        );
+        ));
     }
     Ok(())
 }
@@ -720,7 +724,9 @@ fn cmd_compress_paired(a: &CompressArgs, quiet: bool, show_progress: bool) -> Re
     let name1 = a.input.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
     let name2 = r2.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
     if !is_paired_names(&name1, &name2) {
-        eprintln!("gz: 警告：文件名不符合 _1/_2 配对约定: {name1} / {name2}");
+        progress::eprintln_wrapped(&format!(
+            "gz: 警告：文件名不符合 _1/_2 配对约定: {name1} / {name2}"
+        ));
     }
 
     let strategy = Strategy::parse(&a.compressor)?;
@@ -763,7 +769,7 @@ fn cmd_compress_paired(a: &CompressArgs, quiet: bool, show_progress: bool) -> Re
         let total_in = ps.r1.original_size + ps.r2.original_size;
         let total_out = ps.r1.compressed_size + ps.r2.compressed_size;
         let ratio = if total_out == 0 { 0.0 } else { total_in as f64 / total_out as f64 };
-        eprintln!(
+        progress::eprintln_wrapped(&format!(
             "已压缩 paired [{} + {}] -> {}  ({} -> {} 字节, {:.2}x, R1 {} 记录 / R2 {} 记录)",
             name1,
             name2,
@@ -773,7 +779,7 @@ fn cmd_compress_paired(a: &CompressArgs, quiet: bool, show_progress: bool) -> Re
             ratio,
             ps.r1.record_count,
             ps.r2.record_count
-        );
+        ));
     }
     Ok(())
 }
@@ -802,7 +808,7 @@ fn cmd_decompress_paired(buf: &[u8], a: &DecompressArgs) -> Result<(), GzError> 
     container::decompress_parallel(&g1[..], &mut w1, None, a.threads, a.level, gzip)?;
     let mut w2 = open_write(&o2, a.force)?;
     container::decompress_parallel(&g2[..], &mut w2, None, a.threads, a.level, gzip)?;
-    eprintln!("gz: paired 解压 -> {} , {}", o1.display(), o2.display());
+    progress::eprintln_wrapped(&format!("gz: paired 解压 -> {} , {}", o1.display(), o2.display()));
     Ok(())
 }
 
