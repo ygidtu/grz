@@ -21,7 +21,7 @@
 
 ## 安装与构建
 ```bash
-cargo build --release          # 生成 target/release/gz
+cargo build --release          # 生成 target/release/grz
 cargo test                     # 单元 + 集成 + 属性测试
 cargo bench --bench genomics   # criterion 基准（--quick 更快）
 ```
@@ -33,7 +33,7 @@ cargo bench --bench genomics   # criterion 基准（--quick 更快）
 
 ### 本机原生构建
 ```bash
-cargo build --release                 # 当前平台，产物 target/release/gz
+cargo build --release                 # 当前平台，产物 target/release/grz
 ```
 
 ### 指定 Rust target
@@ -45,7 +45,7 @@ cargo build --release --target x86_64-unknown-linux-gnu
 rustup target add x86_64-unknown-linux-musl
 sudo dnf install musl-tools           # Fedora/RHEL；Debian/Ubuntu: sudo apt install musl-tools
 cargo build --release --target x86_64-unknown-linux-musl
-# 产物 target/x86_64-unknown-linux-musl/release/gz（ldd: statically linked）
+# 产物 target/x86_64-unknown-linux-musl/release/grz（ldd: statically linked）
 
 # macOS（Apple Silicon；需在 macOS 上构建，或用 osxcross）
 cargo build --release --target aarch64-apple-darwin
@@ -72,14 +72,14 @@ cargo zigbuild --release --target x86_64-unknown-linux-musl
 
 ## 使用
 ```bash
-gz compress <in> [-o out] [-f] [--format fastq|sam|bam|vcf]
+grz compress <in> [-o out] [-f] [--format fastq|sam|bam|vcf]
               [--vblock-mb F] [--compressor auto|stored|flate|brotli|lz4|zstd]
               [--level N] [--threads T] [--no-checksum] [--reference ref.fa] [--embed-reference]
-gz compress --paired <R1> <R2> [-o out.grz]   # paired-end FASTQ 打包为单个 .grz
-gz decompress <in.grz> [-o out] [-f] [--keep-name] [--reference ref.fa]
+grz compress --paired <R1> <R2> [-o out.grz]   # paired-end FASTQ 打包为单个 .grz
+grz decompress <in.grz> [-o out] [-f] [--keep-name] [--reference ref.fa]
               [-p|--plain-text] [--threads T] [--level L]   # 默认输出 gzip；-p 纯文本；并行解压
-gz verify <in.grz> [--reference ref.fa]
-gz info <in.grz>
+grz verify <in.grz> [--reference ref.fa]
+grz info <in.grz>
 ```
 
 ### IO 进度条（`-v`，可选）
@@ -105,38 +105,55 @@ gz info <in.grz>
 示例（前后对比）：
 ```bash
 # 旧行为：默认解压为纯文本
-gz decompress a.fastq.grz -o a.fastq            # 纯文本
+grz decompress a.fastq.grz -o a.fastq            # 纯文本
 
 # 新行为：默认解压为 gzip；要纯文本需 -p
-gz decompress a.fastq.grz                       # -> a.fastq.gz（gzip）
-gz decompress a.fastq.grz -p                    # -> a.fastq（纯文本）
-gz decompress a.fastq.gz.grz                    # -> a.fastq.gz（gzip）
-gz decompress a.fastq.gz.grz -p                 # -> a.fastq（纯文本）
+grz decompress a.fastq.grz                       # -> a.fastq.gz（gzip）
+grz decompress a.fastq.grz -p                    # -> a.fastq（纯文本）
+grz decompress a.fastq.gz.grz                    # -> a.fastq.gz（gzip）
+grz decompress a.fastq.gz.grz -p                 # -> a.fastq（纯文本）
 ```
 示例：
 ```bash
-gz compress sample.vcf --threads 8            # -> sample.vcf.grz
-gz compress sample.bam --compressor flate -3  # BAM: BGZF 解码→列式转置→压缩
-cat sample.fq | gz compress - --format fastq -o -   # 流式管道
+grz compress sample.vcf --threads 8            # -> sample.vcf.grz
+grz compress sample.bam --compressor flate -3  # BAM: BGZF 解码→列式转置→压缩
+cat sample.fq | grz compress - --format fastq -o -   # 流式管道
 
 # 解压：文本默认输出 gzip；-p 才输出纯文本
-gz decompress sample.fq.grz                   # -> sample.fq.gz（gzip，默认）
-gz decompress sample.fq.grz -p                # -> sample.fq（纯文本）
-gz decompress sample.vcf.grz -o sample.vcf.gz # 显式命名（内容仍为 gzip）
-gz decompress sample.bam.grz -o sample.bam    # BAM 恒为 BGZF .bam（-p 无效）
+grz decompress sample.fq.grz                   # -> sample.fq.gz（gzip，默认）
+grz decompress sample.fq.grz -p                # -> sample.fq（纯文本）
+grz decompress sample.vcf.grz -o sample.vcf.gz # 显式命名（内容仍为 gzip）
+grz decompress sample.bam.grz -o sample.bam    # BAM 恒为 BGZF .bam（-p 无效）
 
-gz info sample.vcf.grz                        # 元数据 + 首个 VBlock 的 Section 分解
+grz info sample.vcf.grz                        # 元数据 + 首个 VBlock 的 Section 分解
 
 # 参考差分（ART）+ gpos：比对到参考的 BAM 只存与参考的错配，进一步压缩
-gz compress sample.bam --reference ref.fa -o sample.art.grz
-gz decompress sample.art.grz --reference ref.fa -o sample.bam   # 需同一参考（摘要校验）
-gz verify sample.art.grz --reference ref.fa
+grz compress sample.bam --reference ref.fa -o sample.art.grz
+grz decompress sample.art.grz --reference ref.fa -o sample.bam   # 需同一参考（摘要校验）
+grz verify sample.art.grz --reference ref.fa
 ```
 
 ### 参考差分（ART）与 gpos
 - **gpos**：BAM 的 `POS/REFID/NEXT_POS` 列用 zigzag-varint 前向差分（相邻坐标差很小），显著压缩。
 - **ART**：提供 `--reference ref.fa` 时，**BAM/SAM** 的 `SEQ` 只存“与参考的错配 + 插入/软剪碱基”，解压时用参考重建。参考以 `xxh3` 摘要绑定到容器（**默认不内嵌参考本体**，避免容器膨胀），用错/缺参考会报错（退出码 2）。实测（读段取自参考的 20k×100bp）：BAM 3.01x → **3.28x**；SAM 6.69x → **38.6x**（SEQ 段压缩后 −99.7%），且原始字节级还原。
-- **内嵌参考（`--embed-reference`）**：`gz compress x.bam --reference ref.fa --embed-reference` 会把参考 FASTA（zstd 压缩）打包进 `.grz`，之后 `gz decompress x.bam.grz` **无需再指定 `--reference`**（自包含，便于分发）。代价是容器增大（约参考的 zstd 体积）；默认不内嵌以节省空间。
+- **内嵌参考（`--embed-reference`）**：`grz compress x.bam --reference ref.fa --embed-reference` 会把参考 FASTA（zstd 压缩）打包进 `.grz`，之后 `grz decompress x.bam.grz` **无需再指定 `--reference`**（自包含，便于分发）。代价是容器增大（约参考的 zstd 体积）；默认不内嵌以节省空间。
+
+### md5 分发清单（`.grz.md5`）
+- **压缩时默认生成** `<输出>.md5`（`--no-md5` 关闭），标准 GNU md5sum 格式（text 模式，`md5sum -c` 直接可用）：
+  - 第一行：`.grz` 本身（分发产物完整性）；
+  - 之后每行一个**内容物**（解压明文，即 `zcat 原文件.gz | md5sum` 的值；paired 为 R1/R2 两行）。
+- **设计原则**：md5 锚定**内容物**而非 gzip 容器字节——同一份明文可由任何 gzip 实现产生字节不同但解压结果相同的合法 `.gz`（实测 gzip CLI ≠ zlib ≠ libdeflate，且 bgzip 1.25 块边界随版本变化，无法从"header+压缩率"复现原 md5）。gz 文件本身的旧 md5 与重建的 md5 **必然不同**（GTZ/genozip 同样如此），数据同一性由**内容物 md5 相等**证明。
+- **接收方对账**（`.grz` 与 `.md5` 放在同一目录）：
+  ```bash
+  md5sum -c a.fastq.gz.grz.md5        # .grz 行；-p 解压后内容行也全绿
+  grz decompress a.fastq.gz.grz -p     # -> a.fastq
+  md5sum -c a.fastq.gz.grz.md5        # 全绿
+
+  # 默认 gzip 输出模式下，用 zcat 对账内容行：
+  grz decompress a.fastq.gz.grz        # -> a.fastq.gz（重建容器，md5 与原 .gz 不同）
+  zcat a.fastq.gz | md5sum            # == 清单中的内容行
+  ```
+- **解压自动对账**：`grz decompress` 时若 `<输入>.md5` 存在，解压完成即自动比对内容 md5，通过则打印 `gz: 内容 md5 对账通过 [...]`，**不符报错并退出码 2**（`--paired` 同样支持，两行按文件名对应）。清单缺失则跳过（兼容旧文件）。
 
 ## 库 API
 ```rust

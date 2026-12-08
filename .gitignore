@@ -18,3 +18,4 @@
 .vscode/
 
 # 说明：本项目含可执行二进制 (gz)，按 Cargo 惯例保留 Cargo.lock（不忽略）。
+.bench/

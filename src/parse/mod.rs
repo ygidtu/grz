@@ -42,6 +42,20 @@ pub trait FormatCodec: Send + Sync {
     /// 由 section 还原该 VBlock 的字节（要求与输入字节一致）。
     #[expect(clippy::wrong_self_convention, reason = "FormatCodec 的多态方法需要 &self")]
     fn from_sections(&self, sections: &[SectionData]) -> GzResult<Vec<u8>>;
+
+    /// paired 变体：`mate_raw` 是配对子容器中**对应 VBlock 的明文**（记录数与本块一致、
+    /// 按顺序一一对应），编码时可引用它消除双端冗余（R2 序列与 R1 重叠、名字相同）。
+    /// 默认实现忽略 mate，行为与 [`FormatCodec::to_sections`] 一致。
+    fn to_sections_paired(&self, raw: &[u8], mate_raw: &[u8]) -> GzResult<Vec<SectionData>> {
+        let _ = mate_raw;
+        self.to_sections(raw)
+    }
+    /// paired 变体的还原端。默认实现忽略 mate。
+    #[expect(clippy::wrong_self_convention, reason = "FormatCodec 的多态方法需要 &self")]
+    fn from_sections_paired(&self, sections: &[SectionData], mate_raw: &[u8]) -> GzResult<Vec<u8>> {
+        let _ = mate_raw;
+        self.from_sections(sections)
+    }
 }
 
 /// 段类型（FASTQ）。不同格式在各自模块定义自己的段集合。

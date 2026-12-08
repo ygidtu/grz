@@ -6,9 +6,12 @@
 use crate::coder::Codec;
 use crate::compress::{Compressor, Strategy};
 use crate::error::{GzError, GzResult};
+use crate::parse::fastq::Fastq;
 use crate::parse::{FormatCodec, SectionData};
+use md5::Digest as _;
 use rayon::prelude::*;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::sync::Arc;
 use xxhash_rust::xxh3::Xxh3;
 
@@ -98,6 +101,9 @@ pub struct CompressOptions {
     pub reference: Option<std::sync::Arc<crate::reference::Reference>>,
     /// 是否把参考（zstd 压缩后的 FASTA）内嵌进容器；解压时无需外部 `--reference`。
     pub embed_reference: bool,
+    /// `--fast`：选择器模式。首块探测各 section 的最优压缩器，后续块单路编码，
+    /// 省去逐块 5 路试探；比率略升（约 +0.5–2%），压缩更快。默认关闭。
+    pub fast: bool,
 }
 impl Default for CompressOptions {
     fn default() -> Self {
@@ -109,6 +115,7 @@ impl Default for CompressOptions {
             checksum: true,
             reference: None,
             embed_reference: false,
+            fast: false,
         }
     }
 }
@@ -120,6 +127,14 @@ pub struct Stats {
     pub record_count: u64,
     pub vblocks: u64,
     pub file_checksum: u64,
+    /// 内容物（明文）md5：压缩端 = 输入明文流的 md5（等价 `zcat 原文件.gz | md5sum`）；
+    /// 解压端 = 写出明文的 md5。用于生成/核对 `.grz.md5` 分发清单。
+    pub content_md5: [u8; 16],
+}
+
+/// 16 字节 md5 的十六进制小写表示。
+pub fn md5_hex(bytes: &[u8; 16]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 // ------------------------- 结构体（解析视图） -------------------------
@@ -172,12 +187,54 @@ pub struct ParsedContainer {
 
 // ------------------------- 编码单个 VBlock -------------------------
 
+/// 按 `--fast` 选择器结果或压缩策略，对一个已 codec 编码的 section 选压缩器并压缩。
+/// `winners` 为 Some 时走单路（探测得到的胜者），None 时走策略（auto=5 路取最小）。
+#[inline]
+fn compress_section(
+    encoded: &[u8],
+    kind: u8,
+    strategy: &Strategy,
+    winners: Option<&HashMap<u8, Compressor>>,
+    level: u32,
+) -> GzResult<(Compressor, Vec<u8>)> {
+    match winners {
+        Some(w) => {
+            let c = w.get(&kind).copied().unwrap_or(Compressor::Zstd);
+            Ok((c, c.encode(encoded, level)?))
+        }
+        None => strategy.compress(encoded, level),
+    }
+}
+
+/// `--fast` 探测：对一个块逐 section 跑策略选优（auto=5 路），记录 kind → 胜者压缩器。
+/// `mate` 非空时用 paired section（R2 侧），保证探测的是实际会编码的 section 形态。
+fn probe_selectors(
+    block: &[u8],
+    mate: Option<&[u8]>,
+    fmt: &dyn FormatCodec,
+    opts: &CompressOptions,
+) -> GzResult<HashMap<u8, Compressor>> {
+    let sections = match mate {
+        Some(m) => fmt.to_sections_paired(block, m)?,
+        None => fmt.to_sections(block)?,
+    };
+    let mut winners = HashMap::with_capacity(sections.len());
+    for sec in &sections {
+        let codec = Codec::pick(&sec.data);
+        let encoded = codec.encode(&sec.data)?;
+        let (comp, _) = opts.strategy.compress(&encoded, opts.level)?;
+        winners.insert(sec.kind, comp);
+    }
+    Ok(winners)
+}
+
 fn encode_vblock(
     vblock_i: u32,
     num_records: u32,
     input: &[u8],
     fmt: &dyn FormatCodec,
     opts: &CompressOptions,
+    winners: Option<&HashMap<u8, Compressor>>,
 ) -> GzResult<(Vec<u8>, u64)> {
     let sections = fmt.to_sections(input)?;
     let mut body = Vec::new();
@@ -185,7 +242,8 @@ fn encode_vblock(
     for sec in &sections {
         let codec = Codec::pick(&sec.data);
         let encoded = codec.encode(&sec.data)?;
-        let (comp, payload) = opts.strategy.compress(&encoded, opts.level)?;
+        let (comp, payload) =
+            compress_section(&encoded, sec.kind, &opts.strategy, winners, opts.level)?;
         digest_in.extend_from_slice(&sec.data);
         body.push(sec.kind);
         body.push(codec.id());
@@ -253,6 +311,7 @@ pub fn compress_stream<R: Read, W: Write>(
 
     let mut stats = Stats::default();
     let mut file_hash = Xxh3::new();
+    let mut content_md5 = md5::Md5::new();
     let mut index: Vec<(u64, u64, u32, u64)> = Vec::new();
     let mut out_pos = head.len() as u64 + ref_blob.len() as u64;
 
@@ -262,6 +321,8 @@ pub fn compress_stream<R: Read, W: Write>(
     let mut at_eof = false;
     let mut vb_i: u32 = 0;
     let mut batch: Vec<(u32, u32, Vec<u8>)> = Vec::new();
+    // `--fast` 选择器：首块探测出的 kind→胜者压缩器（只读，供后续块单路编码）。
+    let mut winners: Option<HashMap<u8, Compressor>> = None;
 
     loop {
         // 读取更多输入，尽量凑到一个可扫描的块
@@ -285,21 +346,45 @@ pub fn compress_stream<R: Read, W: Write>(
         let input = input.to_vec();
         buf = rest.to_vec();
 
+        // 首块探测（在任何并行 flush 之前完成，保证确定性、无竞态）
+        if opts.fast && winners.is_none() {
+            winners = Some(probe_selectors(&input, None, fmt, opts)?);
+        }
+
         file_hash.update(&input);
+        content_md5.update(&input);
         stats.original_size += input.len() as u64;
         stats.record_count += span.records as u64;
 
         batch.push((vb_i, span.records as u32, input));
         vb_i += 1;
         if batch.len() >= threads {
-            flush_batch(&mut writer, &mut batch, fmt, opts, &mut index, &mut out_pos, &mut stats)?;
+            flush_batch(
+                &mut writer,
+                &mut batch,
+                fmt,
+                opts,
+                winners.as_ref(),
+                &mut index,
+                &mut out_pos,
+                &mut stats,
+            )?;
         }
         if at_eof && buf.is_empty() {
             break;
         }
     }
     if !batch.is_empty() {
-        flush_batch(&mut writer, &mut batch, fmt, opts, &mut index, &mut out_pos, &mut stats)?;
+        flush_batch(
+            &mut writer,
+            &mut batch,
+            fmt,
+            opts,
+            winners.as_ref(),
+            &mut index,
+            &mut out_pos,
+            &mut stats,
+        )?;
     }
 
     // Footer
@@ -326,14 +411,17 @@ pub fn compress_stream<R: Read, W: Write>(
     stats.compressed_size = out_pos + foot.len() as u64;
     stats.vblocks = index.len() as u64;
     stats.file_checksum = if opts.checksum { file_hash.digest() } else { 0 };
+    stats.content_md5 = content_md5.finalize().into();
     Ok(stats)
 }
 
+#[allow(clippy::too_many_arguments)] // 内部批处理辅助：writer/批次/格式/选项/选择器/索引/偏移/统计均为必要上下文
 fn flush_batch<W: Write>(
     writer: &mut W,
     batch: &mut Vec<(u32, u32, Vec<u8>)>,
     fmt: &dyn FormatCodec,
     opts: &CompressOptions,
+    winners: Option<&HashMap<u8, Compressor>>,
     index: &mut Vec<(u64, u64, u32, u64)>,
     out_pos: &mut u64,
     stats: &mut Stats,
@@ -341,7 +429,7 @@ fn flush_batch<W: Write>(
     // 并行编码，rayon 的 collect 保持输入顺序 → 输出确定性。
     let encoded: GzResult<Vec<(Vec<u8>, u64)>> = batch
         .par_iter()
-        .map(|(i, recs, input)| encode_vblock(*i, *recs, input, fmt, opts))
+        .map(|(i, recs, input)| encode_vblock(*i, *recs, input, fmt, opts, winners))
         .collect();
     let encoded = encoded?;
     for ((i, recs, _input), (vb, digest)) in batch.drain(..).zip(encoded) {
@@ -557,6 +645,7 @@ pub fn decompress_stream<R: Read, W: Write>(
 
     let mut stats = Stats::default();
     let mut file_hash = Xxh3::new();
+    let mut content_md5 = md5::Md5::new();
     let mut written = 0u64;
     let mut pending: Vec<u8> = Vec::new(); // 回退的最后 1 字节（处理文本末尾换行）
     let mut vb_count = 0u64;
@@ -612,6 +701,7 @@ pub fn decompress_stream<R: Read, W: Write>(
         chunk.extend_from_slice(&bytes);
         if let Some(last) = chunk.pop() {
             file_hash.update(&chunk);
+            content_md5.update(&chunk);
             writer.write_all(&chunk)?;
             written += chunk.len() as u64;
             pending = vec![last];
@@ -675,6 +765,7 @@ pub fn decompress_stream<R: Read, W: Write>(
     }
     if !pending.is_empty() {
         file_hash.update(&pending);
+        content_md5.update(&pending);
         writer.write_all(&pending)?;
         written += pending.len() as u64;
         pending.clear();
@@ -690,6 +781,7 @@ pub fn decompress_stream<R: Read, W: Write>(
     stats.original_size = original_size;
     stats.vblocks = vb_count;
     stats.file_checksum = file_checksum;
+    stats.content_md5 = content_md5.finalize().into();
     Ok(stats)
 }
 
@@ -886,30 +978,7 @@ struct RawVBlock {
 
 /// 解码一个已读取压缩字节的 VBlock → 该块明文字节（含 section crc32 与 vblock digest 校验）。
 fn decode_raw_vblock(raw: &RawVBlock, fmt: &dyn FormatCodec) -> GzResult<Vec<u8>> {
-    let mut recon_sections = Vec::with_capacity(raw.sections.len());
-    let mut digest_in = Vec::new();
-    for s in &raw.sections {
-        let actual = crc32(&s.payload);
-        if actual != s.crc {
-            return Err(GzError::Checksum {
-                location: format!("section {}", s.kind),
-                expected: s.crc,
-                actual,
-            });
-        }
-        let codec = Codec::from_id(s.codec_id)?;
-        let comp = Compressor::from_id(s.comp_id)?;
-        let coder_out = comp.decode(&s.payload)?;
-        let recon = codec.decode(&coder_out, s.recon_len as usize)?;
-        if recon.len() != s.recon_len as usize {
-            return Err(GzError::InvalidFile(format!("section {} recon 长度不符", s.kind)));
-        }
-        digest_in.extend_from_slice(&recon);
-        recon_sections.push(SectionData { kind: s.kind, data: recon });
-    }
-    if xxh3(&digest_in) != raw.digest {
-        return Err(GzError::Integrity { expected: raw.digest, actual: xxh3(&digest_in) });
-    }
+    let recon_sections = decode_raw_vblock_sections(raw)?;
     fmt.from_sections(&recon_sections)
 }
 
@@ -1003,6 +1072,7 @@ pub fn decompress_parallel<R: Read, W: Write>(
 
     let mut stats = Stats::default();
     let mut file_hash = Xxh3::new();
+    let mut content_md5 = md5::Md5::new();
     let mut written = 0u64;
     let mut vb_count = 0u64;
     let mut batch: Vec<RawVBlock> = Vec::new();
@@ -1016,6 +1086,7 @@ pub fn decompress_parallel<R: Read, W: Write>(
             if let Some((pp, pm)) = pending_tail.replace(($plain, $member)) {
                 let plen = pp.len();
                 file_hash.update(&pp);
+                content_md5.update(&pp);
                 let out = match pm {
                     Some(m) => m,
                     None => pp,
@@ -1138,6 +1209,7 @@ pub fn decompress_parallel<R: Read, W: Write>(
         }
         let plen = plain.len();
         file_hash.update(&plain);
+        content_md5.update(&plain);
         let out = if gzip { gzip_bytes(&plain, level)? } else { plain };
         writer.write_all(&out)?;
         written += plen as u64;
@@ -1153,6 +1225,7 @@ pub fn decompress_parallel<R: Read, W: Write>(
     stats.original_size = original_size;
     stats.vblocks = vb_count;
     stats.file_checksum = file_checksum;
+    stats.content_md5 = content_md5.finalize().into();
     Ok(stats)
 }
 
@@ -1191,36 +1264,83 @@ pub fn compress_paired<W: Write>(
     name1: &str,
     name2: &str,
 ) -> GzResult<PairedStats> {
-    let mut g1 = Vec::new();
-    let s1 = compress_stream(r1, &mut g1, fmt, opts, name1)?;
-    let mut g2 = Vec::new();
-    let s2 = compress_stream(r2, &mut g2, fmt, opts, name2)?;
-
-    let mut meta = Vec::new();
-    put_u16(&mut meta, PAIRED_VERSION);
-    put_u16(&mut meta, name1.len() as u16);
-    meta.extend_from_slice(name1.as_bytes());
-    put_u16(&mut meta, name2.len() as u16);
-    meta.extend_from_slice(name2.as_bytes());
-    put_u64(&mut meta, g1.len() as u64);
-    put_u64(&mut meta, g2.len() as u64);
-    let crc = crc32(&meta);
-
-    writer.write_all(PAIRED_MAGIC)?;
-    writer.write_all(&meta)?;
-    writer.write_all(&crc.to_le_bytes())?;
-    writer.write_all(&g1)?;
-    writer.write_all(&g2)?;
+    // 统一走同步双流实现（联合编码）；内存版仅是缓冲包装
+    let mut buf = std::io::Cursor::new(Vec::new());
+    let stats = compress_paired_stream(r1, r2, &mut buf, fmt, opts, name1, name2)?;
+    writer.write_all(&buf.into_inner())?;
     writer.flush()?;
-    Ok(PairedStats {
-        meta: PairedMeta { name1: name1.to_string(), name2: name2.to_string() },
-        r1: s1,
-        r2: s2,
-    })
+    Ok(stats)
 }
 
-/// 流式 paired 压缩：两个输入 reader 直接喂 `compress_stream` 顺序写入可 seek 的 writer，
-/// 事后 seek 回填 `len1/len2/crc`。**不把明文或子容器整体驻留内存**（峰值 ≈ `threads×vblock`）。
+/// 从 FASTQ 流读取 `want` 条记录（4 行/条）追加到 `out`，返回实际读取的记录数。
+/// 块始终落在记录边界上；R1/R2 用同一记录数切块即可天然一一对应。
+fn read_fq_records<R: BufRead>(reader: &mut R, want: usize, out: &mut Vec<u8>) -> GzResult<usize> {
+    let mut lines = 0usize;
+    let mut line = Vec::new();
+    for _ in 0..want * 4 {
+        line.clear();
+        let n = reader.read_until(b'\n', &mut line).map_err(GzError::Io)?;
+        if n == 0 {
+            break; // EOF
+        }
+        out.extend_from_slice(&line);
+        lines += 1;
+    }
+    Ok(lines / 4)
+}
+
+/// paired 批量编码的单块产物：`(R1 VBlock, R1 摘要, R2 VBlock, R2 摘要)`。
+type PairedEncodedVb = (Vec<u8>, u64, Vec<u8>, u64);
+
+/// 编码一个 R2 VBlock（联合编码：`mate` 是配对的 R1 块明文，作为编码上下文）。
+/// 与 [`encode_vblock`] 的唯一差别是 section 经由 `to_sections_paired` 产出。
+fn encode_vblock_paired(
+    vblock_i: u32,
+    num_records: u32,
+    input: &[u8],
+    mate: &[u8],
+    fmt: &dyn FormatCodec,
+    opts: &CompressOptions,
+    winners: Option<&HashMap<u8, Compressor>>,
+) -> GzResult<(Vec<u8>, u64)> {
+    let sections = fmt.to_sections_paired(input, mate)?;
+    let mut digest_in = Vec::new();
+    let mut body = Vec::new();
+    for sec in &sections {
+        let codec = Codec::pick(&sec.data);
+        let encoded = codec.encode(&sec.data)?;
+        let (comp, payload) =
+            compress_section(&encoded, sec.kind, &opts.strategy, winners, opts.level)?;
+        digest_in.extend_from_slice(&sec.data);
+        body.push(sec.kind);
+        body.push(codec.id());
+        body.push(comp.id());
+        put_u32(&mut body, sec.data.len() as u32);
+        put_u32(&mut body, payload.len() as u32);
+        put_u32(&mut body, crc32(&payload));
+        body.extend_from_slice(&payload);
+    }
+    let digest = xxh3(&digest_in);
+    let mut vb = Vec::new();
+    vb.extend_from_slice(VB_MAGIC);
+    put_u32(&mut vb, vblock_i);
+    put_u32(&mut vb, num_records);
+    put_u64(&mut vb, digest);
+    put_u16(&mut vb, sections.len() as u16);
+    vb.extend_from_slice(&body);
+    Ok((vb, digest))
+}
+
+/// paired 流式压缩（同步双流版）：R1/R2 两个输入按**相同记录数**逐块推进，
+/// R2 的每个 VBlock 在编码时引用 R1 对应块的明文（双端联合编码：名字引用 + 序列重叠），
+/// R1 侧与单流压缩完全一致。
+///
+/// 布局与旧版一致：外层 `GRNZP` + 两个完整子容器（grz1 在前）。为让 grz1 区段先完成，
+/// R2 的 VBlock（压缩后）暂存在内存缓冲里，随后按序写出——内存峰值额外增加
+/// 约 R2 子容器的压缩体大小（通常远小于其明文）。
+///
+/// 块对齐规则：每块记录数由 `vblock_bytes` 估算（约 350B/记录），R2 精确读同样条数，
+/// 保证 R1/R2 块一一对应；任一侧提前 EOF 或条数不符即报错。
 ///
 /// 要求 `W: Write + Seek`（如 `File`）；不支持管道/stdout。
 pub fn compress_paired_stream<R1: Read, R2: Read, W: Write + Seek>(
@@ -1232,8 +1352,10 @@ pub fn compress_paired_stream<R1: Read, R2: Read, W: Write + Seek>(
     name1: &str,
     name2: &str,
 ) -> GzResult<PairedStats> {
-    w.write_all(PAIRED_MAGIC)?;
+    let created_by = format!("genozip-rs {}", env!("CARGO_PKG_VERSION"));
 
+    // ---- 外层 meta（与旧版一致） ----
+    w.write_all(PAIRED_MAGIC)?;
     let mut head = Vec::new();
     put_u16(&mut head, PAIRED_VERSION);
     put_u16(&mut head, name1.len() as u16);
@@ -1247,21 +1369,175 @@ pub fn compress_paired_stream<R1: Read, R2: Read, W: Write + Seek>(
     w.write_all(&0u64.to_le_bytes())?; // len2 占位
     let crc_off = w.stream_position()?;
     w.write_all(&0u32.to_le_bytes())?; // crc 占位
-    let grz1_start = w.stream_position()?;
 
-    let s1 = compress_stream(r1, &mut w, fmt, opts, name1)?;
-    let grz2_start = w.stream_position()?;
-    let len1 = grz2_start - grz1_start;
+    let mut br1 = BufReader::with_capacity(1 << 20, r1);
+    let mut br2 = BufReader::with_capacity(1 << 20, r2);
 
-    let s2 = compress_stream(r2, &mut w, fmt, opts, name2)?;
-    let end = w.stream_position()?;
-    let len2 = end - grz2_start;
+    // ---- 子容器 header（R1/R2 各一个；paired 不使用参考） ----
+    let build_header = |fmt: &dyn FormatCodec| -> Vec<u8> {
+        let mut h = Vec::new();
+        h.extend_from_slice(MAGIC);
+        put_u16(&mut h, FORMAT_VERSION);
+        h.push(fmt.format_id());
+        put_u16(&mut h, 0u16); // flags
+        put_u32(&mut h, opts.vblock_bytes as u32);
+        put_u16(&mut h, CODEC_VERSION);
+        h.push(0u8); // ref_present
+        put_u64(&mut h, 0u64); // ref_digest
+        h.push(0u8); // embed_ref
+        put_u64(&mut h, 0u64); // ref_blob len
+        put_u16(&mut h, created_by.len() as u16);
+        h.extend_from_slice(created_by.as_bytes());
+        let hc = crc32(&h);
+        put_u32(&mut h, hc);
+        h
+    };
+    let hdr1 = build_header(fmt);
+    let hdr2 = build_header(fmt);
+    w.write_all(&hdr1)?;
+    let mut out_pos1 = hdr1.len() as u64;
 
-    // 回填 len1/len2
+    // ---- 同步逐块压缩（批量并行编码：块间独立，rayon 并行；collect 保序 → 输出确定） ----
+    let threads = if opts.threads == 0 { rayon::current_num_threads() } else { opts.threads.max(1) };
+    let want = (opts.vblock_bytes / 350).clamp(64, 4096); // 每块记录数估算
+    let mut stats1 = Stats::default();
+    let mut stats2 = Stats::default();
+    let mut index1: Vec<(u64, u64, u32, u64)> = Vec::new();
+    let mut index2: Vec<(u64, u64, u32, u64)> = Vec::new();
+    let mut buf2: Vec<u8> = Vec::new(); // R2 VBlock（压缩后）缓冲
+    let mut file_hash1 = Xxh3::new();
+    let mut file_hash2 = Xxh3::new();
+    let mut cm5_1 = md5::Md5::new();
+    let mut cm5_2 = md5::Md5::new();
+    let mut vb1_count = 0u64;
+    let mut vb2_count = 0u64;
+    let mut vb2_region = hdr2.len() as u64; // index2 的 offset 基准（子容器内绝对位置）
+
+    // 批量缓冲：(blk1, blk2, 记录数)。读是顺序的，编码是并行的。
+    let mut batch: Vec<(Vec<u8>, Vec<u8>, usize)> = Vec::new();
+    let mut eof = false;
+    // `--fast` 选择器：R1/R2 各自首块探测出的 kind→胜者压缩器（只读）。
+    let mut winners1: Option<HashMap<u8, Compressor>> = None;
+    let mut winners2: Option<HashMap<u8, Compressor>> = None;
+
+    loop {
+        if !eof {
+            let mut blk1 = Vec::new();
+            let n1 = read_fq_records(&mut br1, want, &mut blk1)?;
+            if n1 == 0 {
+                eof = true;
+            } else {
+                let mut blk2 = Vec::new();
+                let n2 = read_fq_records(&mut br2, n1, &mut blk2)?;
+                if n2 != n1 {
+                    return Err(GzError::InvalidFile(format!(
+                        "paired 两端记录数不一致: R1 {n1} vs R2 {n2}"
+                    )));
+                }
+                if n1 < want {
+                    eof = true; // 读不满一块 → 已到文件尾
+                }
+                // 首块探测（在并行 flush 之前，保证确定性、无竞态）
+                if opts.fast && winners1.is_none() {
+                    winners1 = Some(probe_selectors(&blk1, None, fmt, opts)?);
+                    winners2 = Some(probe_selectors(&blk2, Some(&blk1), fmt, opts)?);
+                }
+                batch.push((blk1, blk2, n1));
+            }
+        }
+        if batch.len() >= threads || (eof && !batch.is_empty()) {
+            let base1 = vb1_count;
+            let base2 = vb2_count;
+            let n_batch = batch.len();
+            let w1 = winners1.as_ref();
+            let w2 = winners2.as_ref();
+            let encoded: GzResult<Vec<PairedEncodedVb>> = batch
+                .par_iter()
+                .enumerate()
+                .map(|(i, (b1, b2, n))| {
+                    let (vb1, d1) =
+                        encode_vblock((base1 + i as u64) as u32, *n as u32, b1, fmt, opts, w1)?;
+                    let (vb2, d2) = encode_vblock_paired(
+                        (base2 + i as u64) as u32, *n as u32, b2, b1, fmt, opts, w2,
+                    )?;
+                    Ok((vb1, d1, vb2, d2))
+                })
+                .collect();
+            let encoded = encoded?;
+            for ((b1, b2, n), (vb1, d1, vb2, d2)) in batch.drain(..).zip(encoded) {
+                file_hash1.update(&b1);
+                cm5_1.update(&b1);
+                stats1.original_size += b1.len() as u64;
+                stats1.record_count += n as u64;
+                w.write_all(&vb1)?;
+                index1.push((out_pos1, vb1.len() as u64, n as u32, d1));
+                out_pos1 += vb1.len() as u64;
+
+                file_hash2.update(&b2);
+                cm5_2.update(&b2);
+                stats2.original_size += b2.len() as u64;
+                stats2.record_count += n as u64;
+                index2.push((vb2_region, vb2.len() as u64, n as u32, d2));
+                vb2_region += vb2.len() as u64;
+                buf2.extend_from_slice(&vb2);
+            }
+            vb1_count += n_batch as u64;
+            vb2_count += n_batch as u64;
+        }
+        if eof && batch.is_empty() {
+            break;
+        }
+    }
+
+    // ---- grz1 footer ----
+    let mut foot1 = Vec::new();
+    foot1.extend_from_slice(FT_MAGIC);
+    put_u32(&mut foot1, vb1_count as u32);
+    put_u64(&mut foot1, stats1.original_size);
+    put_u64(&mut foot1, stats1.record_count);
+    put_u64(&mut foot1, file_hash1.digest());
+    foot1.push(1u8); // checksum algo: xxh3
+    put_u16(&mut foot1, name1.len() as u16);
+    foot1.extend_from_slice(name1.as_bytes());
+    for (offset, comp_len, records, digest) in &index1 {
+        put_u64(&mut foot1, *offset);
+        put_u64(&mut foot1, *comp_len);
+        put_u32(&mut foot1, *records);
+        put_u64(&mut foot1, *digest);
+    }
+    let fc1 = crc32(&foot1[4..]);
+    put_u32(&mut foot1, fc1);
+    w.write_all(&foot1)?;
+
+    // ---- grz2 子容器：header + 缓冲的 VBlock + footer ----
+    w.write_all(&hdr2)?;
+    w.write_all(&buf2)?;
+    let mut foot2 = Vec::new();
+    foot2.extend_from_slice(FT_MAGIC);
+    put_u32(&mut foot2, vb2_count as u32);
+    put_u64(&mut foot2, stats2.original_size);
+    put_u64(&mut foot2, stats2.record_count);
+    put_u64(&mut foot2, file_hash2.digest());
+    foot2.push(1u8);
+    put_u16(&mut foot2, name2.len() as u16);
+    foot2.extend_from_slice(name2.as_bytes());
+    for (offset, comp_len, records, digest) in &index2 {
+        put_u64(&mut foot2, *offset);
+        put_u64(&mut foot2, *comp_len);
+        put_u32(&mut foot2, *records);
+        put_u64(&mut foot2, *digest);
+    }
+    let fc2 = crc32(&foot2[4..]);
+    put_u32(&mut foot2, fc2);
+    w.write_all(&foot2)?;
+    w.flush()?;
+
+    // ---- 回填 len1/len2/crc（与旧版一致） ----
+    let len1 = out_pos1 + foot1.len() as u64; // 含 hdr1 起点
+    let len2 = hdr2.len() as u64 + buf2.len() as u64 + foot2.len() as u64;
     w.seek(SeekFrom::Start(len1_off))?;
     w.write_all(&len1.to_le_bytes())?;
     w.write_all(&len2.to_le_bytes())?;
-    // 重算并回填 crc（覆盖 ver..len2 的元数据；内存构造，无需回读文件）
     let mut meta = Vec::new();
     put_u16(&mut meta, PAIRED_VERSION);
     put_u16(&mut meta, name1.len() as u16);
@@ -1275,11 +1551,357 @@ pub fn compress_paired_stream<R1: Read, R2: Read, W: Write + Seek>(
     w.write_all(&crc.to_le_bytes())?;
     w.flush()?;
 
+    stats1.vblocks = vb1_count;
+    stats2.vblocks = vb2_count;
+    stats1.file_checksum = file_hash1.digest();
+    stats2.file_checksum = file_hash2.digest();
+    stats1.content_md5 = cm5_1.finalize().into();
+    stats2.content_md5 = cm5_2.finalize().into();
+    stats1.compressed_size = len1;
+    stats2.compressed_size = len2;
     Ok(PairedStats {
         meta: PairedMeta { name1: name1.to_string(), name2: name2.to_string() },
-        r1: s1,
-        r2: s2,
+        r1: stats1,
+        r2: stats2,
     })
+}
+
+/// 从流中读取下一个 VBlock 的压缩字节（含各 section 的 crc/digest 校验所需元数据）；
+/// 遇到 Footer 魔数返回 `None`。是 [`decode_raw_vblock`] 的取数端。
+fn read_next_vblock<R: Read>(reader: &mut R) -> GzResult<Option<RawVBlock>> {
+    let tag = read_exact(reader, 4)?;
+    if tag == FT_MAGIC {
+        return Ok(None);
+    }
+    if tag != VB_MAGIC {
+        return Err(GzError::InvalidFile("VBlock/Footer 魔数错误".into()));
+    }
+    let _vblock_i = rd_u32(reader)?;
+    let num_records = rd_u32(reader)?;
+    let digest = rd_u64(reader)?;
+    let section_count = rd_u16(reader)? as usize;
+    let mut sections = Vec::with_capacity(section_count);
+    for _ in 0..section_count {
+        let kind = read_exact(reader, 1)?[0];
+        let codec_id = read_exact(reader, 1)?[0];
+        let comp_id = read_exact(reader, 1)?[0];
+        let recon_len = rd_u32(reader)?;
+        let comp_len = rd_u32(reader)?;
+        let crc = rd_u32(reader)?;
+        let payload = read_exact(reader, comp_len as usize)?;
+        sections.push(RawSection { kind, codec_id, comp_id, recon_len, crc, payload });
+    }
+    Ok(Some(RawVBlock { num_records, digest, sections }))
+}
+
+/// 读取并校验子容器 Footer，返回 `(original_size, record_count, file_checksum)`。
+fn read_and_verify_footer<R: Read>(reader: &mut R, expect_vb_count: u64) -> GzResult<(u64, u64, u64)> {
+    let vblock_count = rd_u32(reader)? as u64;
+    if vblock_count != expect_vb_count {
+        return Err(GzError::InvalidFile(format!(
+            "Footer VBlock 数 {vblock_count} != 实际 {expect_vb_count}"
+        )));
+    }
+    let original_size = rd_u64(reader)?;
+    let record_count = rd_u64(reader)?;
+    let file_checksum = rd_u64(reader)?;
+    let checksum_algo = read_exact(reader, 1)?[0];
+    let on_len = rd_u16(reader)? as usize;
+    let orig_name = read_exact(reader, on_len)?;
+    let mut foot_cover = Vec::new();
+    foot_cover.extend_from_slice(&(vblock_count as u32).to_le_bytes());
+    foot_cover.extend_from_slice(&original_size.to_le_bytes());
+    foot_cover.extend_from_slice(&record_count.to_le_bytes());
+    foot_cover.extend_from_slice(&file_checksum.to_le_bytes());
+    foot_cover.push(checksum_algo);
+    foot_cover.extend_from_slice(&(on_len as u16).to_le_bytes());
+    foot_cover.extend_from_slice(&orig_name);
+    for _ in 0..vblock_count {
+        let off = rd_u64(reader)?;
+        let cl = rd_u64(reader)?;
+        let nr = rd_u32(reader)?;
+        let dg = rd_u64(reader)?;
+        foot_cover.extend_from_slice(&off.to_le_bytes());
+        foot_cover.extend_from_slice(&cl.to_le_bytes());
+        foot_cover.extend_from_slice(&nr.to_le_bytes());
+        foot_cover.extend_from_slice(&dg.to_le_bytes());
+    }
+    let footer_crc = rd_u32(reader)?;
+    if crc32(&foot_cover) != footer_crc {
+        return Err(GzError::Checksum {
+            location: "footer".into(),
+            expected: footer_crc,
+            actual: crc32(&foot_cover),
+        });
+    }
+    Ok((original_size, record_count, file_checksum))
+}
+
+/// 把 VBlock 压缩字节解码为 section 明文（crc + codec + xxh3 三级校验），
+/// 不做格式级重组——由调用方选择普通或 paired 的 `from_sections`。
+fn decode_raw_vblock_sections(raw: &RawVBlock) -> GzResult<Vec<SectionData>> {
+    let mut recon_sections = Vec::with_capacity(raw.sections.len());
+    let mut digest_in = Vec::new();
+    for s in &raw.sections {
+        let actual = crc32(&s.payload);
+        if actual != s.crc {
+            return Err(GzError::Checksum {
+                location: format!("section {}", s.kind),
+                expected: s.crc,
+                actual,
+            });
+        }
+        let codec = Codec::from_id(s.codec_id)?;
+        let comp = Compressor::from_id(s.comp_id)?;
+        let coder_out = comp.decode(&s.payload)?;
+        let recon = codec.decode(&coder_out, s.recon_len as usize)?;
+        if recon.len() != s.recon_len as usize {
+            return Err(GzError::InvalidFile(format!("section {} recon 长度不符", s.kind)));
+        }
+        digest_in.extend_from_slice(&recon);
+        recon_sections.push(SectionData { kind: s.kind, data: recon });
+    }
+    if xxh3(&digest_in) != raw.digest {
+        return Err(GzError::Integrity { expected: raw.digest, actual: xxh3(&digest_in) });
+    }
+    Ok(recon_sections)
+}
+
+/// 并行 gzip 写出**一侧**的明文块：除最后一块（留作 pending 供末尾裁剪）外，
+/// 其余块用 rayon 并行 gzip 后按流顺序写出。md5 对 gzip 前的明文按流顺序累计。
+fn flush_side<W: Write>(
+    w: &mut W,
+    pending: &mut Option<Vec<u8>>,
+    new_plains: &mut Vec<Vec<u8>>,
+    gzip_out: bool,
+    level: u32,
+    hasher: &mut md5::Md5,
+) -> GzResult<()> {
+    let mut all: Vec<Vec<u8>> = Vec::with_capacity(new_plains.len() + 1);
+    if let Some(p) = pending.take() {
+        all.push(p);
+    }
+    all.append(new_plains);
+    if all.is_empty() {
+        return Ok(());
+    }
+    if all.len() == 1 {
+        // 仅一块：留作 pending（可能是末尾块，需按 original_size 裁剪）
+        *pending = all.pop();
+        return Ok(());
+    }
+    let last = all.pop().unwrap(); // 留出作 pending
+    for p in &all {
+        hasher.update(p);
+    }
+    if gzip_out {
+        let gz: Vec<GzResult<Vec<u8>>> =
+            all.par_iter().map(|p| gzip_bytes(p, level)).collect();
+        for g in gz {
+            w.write_all(&g?)?;
+        }
+    } else {
+        for p in &all {
+            w.write_all(p)?;
+        }
+    }
+    *pending = Some(last);
+    Ok(())
+}
+
+/// paired 同步交错解压：R1/R2 两个子容器流按 VBlock 一一配对解码，
+/// R2 侧的联合编码段（名字引用 R1 / 序列重叠）以 R1 对应块明文为窗口还原；
+/// 旧格式段自动走独立解码，与旧 paired 文件兼容。
+///
+/// 输出明文按各侧 Footer 的 `original_size` 裁剪尾部换行（最后一块暂存到 Footer 读完）。
+/// `gzip_out=true` 时两侧明文各自压缩为 multi-member gzip 后写出。
+pub fn decompress_paired_sync<R1: Read, R2: Read, W1: Write, W2: Write>(
+    mut r1: R1,
+    mut r2: R2,
+    mut w1: W1,
+    mut w2: W2,
+    gzip_out: bool,
+    level: u32,
+) -> GzResult<(Stats, Stats)> {
+    // paired 仅 FASTQ；两个子容器 header 各自校验（paired 不使用参考）
+    let h1 = read_header(&mut r1)?;
+    let _h2 = read_header(&mut r2)?;
+    let _ = (&h1.ref_present, &h1.embed_ref);
+    let fmt = Fastq;
+
+    let mut stats1 = Stats::default();
+    let mut stats2 = Stats::default();
+    let mut pending1: Option<Vec<u8>> = None;
+    let mut pending2: Option<Vec<u8>> = None;
+    let mut md5_1 = md5::Md5::new();
+    let mut md5_2 = md5::Md5::new();
+    let mut vb1_count = 0u64;
+    let mut vb2_count = 0u64;
+    let threads = rayon::current_num_threads().max(1);
+
+    // 批量并行解码：R1/R2 各自并行；R2 的联合段用**同索引** R1 块明文作 mate 窗口。
+    // 新格式两端块一一对应（压缩端保证记录数一致），故按索引配对安全。
+    let mut batch1: Vec<RawVBlock> = Vec::new();
+    let mut batch2: Vec<RawVBlock> = Vec::new();
+    let mut eof1 = false;
+    let mut eof2 = false;
+
+    loop {
+        if !eof1 {
+            match read_next_vblock(&mut r1)? {
+                Some(vb) => batch1.push(vb),
+                None => eof1 = true,
+            }
+        }
+        if !eof2 {
+            match read_next_vblock(&mut r2)? {
+                Some(vb) => batch2.push(vb),
+                None => eof2 = true,
+            }
+        }
+        let drained = batch1.len() >= threads || batch2.len() >= threads
+            || ((eof1 || eof2) && (!batch1.is_empty() || !batch2.is_empty()));
+        if !drained {
+            if eof1 && eof2 {
+                break;
+            }
+            continue;
+        }
+        if batch1.is_empty() && batch2.is_empty() {
+            break;
+        }
+
+        let n1 = batch1.len();
+        let n2 = batch2.len();
+        let n = n1.min(n2);
+
+        // 并行解码 R1
+        let plain1: Vec<GzResult<Vec<u8>>> = batch1[..n]
+            .par_iter()
+            .map(|vb| {
+                let sections = decode_raw_vblock_sections(vb)?;
+                fmt.from_sections(&sections)
+            })
+            .collect();
+        // 并行解码 R2（联合段用同索引 R1 明文）
+        let plain2: Vec<GzResult<Vec<u8>>> = batch2[..n]
+            .par_iter()
+            .enumerate()
+            .map(|(idx, vb)| {
+                let sections = decode_raw_vblock_sections(vb)?;
+                let mate_ref = sections.iter().any(|s| {
+                    (s.kind == crate::parse::fq_section::QNAME
+                        && s.data.first() == Some(&crate::parse::fastq::fq_paired_qname::MATE_REF))
+                        || (s.kind == crate::parse::fq_section::SEQ
+                            && s.data.first() == Some(&crate::parse::fastq::fq_paired_seq::FLAG))
+                });
+                if mate_ref {
+                    match plain1.get(idx).and_then(|r| r.as_ref().ok()) {
+                        Some(m) => fmt.from_sections_paired(&sections, m),
+                        None => Err(GzError::InvalidFile(
+                            "paired 联合解码缺少对应 R1 块（文件可能损坏或两端块数不一致）".into(),
+                        )),
+                    }
+                } else {
+                    fmt.from_sections(&sections)
+                }
+            })
+            .collect();
+
+        // 收集本批明文（主批 + 余量），统一交给 flush_side 并行 gzip 写出
+        let mut plains1: Vec<Vec<u8>> = Vec::with_capacity(n);
+        let mut plains2: Vec<Vec<u8>> = Vec::with_capacity(n);
+        let mut it1 = plain1.into_iter();
+        let mut it2 = plain2.into_iter();
+        for i in 0..n {
+            let p1 = it1.next().expect("plain1 数量不足")?;
+            stats1.record_count += batch1[i].num_records as u64;
+            stats1.original_size += p1.len() as u64;
+            plains1.push(p1);
+            vb1_count += 1;
+
+            let p2 = it2.next().expect("plain2 数量不足")?;
+            stats2.record_count += batch2[i].num_records as u64;
+            stats2.original_size += p2.len() as u64;
+            plains2.push(p2);
+            vb2_count += 1;
+        }
+        batch1.drain(..n);
+        batch2.drain(..n);
+
+        // 余量（两端块数不等时）：独立解码
+        while !batch1.is_empty() {
+            let vb = batch1.remove(0);
+            let sections = decode_raw_vblock_sections(&vb)?;
+            let p = fmt.from_sections(&sections)?;
+            stats1.record_count += vb.num_records as u64;
+            stats1.original_size += p.len() as u64;
+            plains1.push(p);
+            vb1_count += 1;
+        }
+        while !batch2.is_empty() {
+            let vb = batch2.remove(0);
+            let sections = decode_raw_vblock_sections(&vb)?;
+            let p = fmt.from_sections(&sections)?;
+            stats2.record_count += vb.num_records as u64;
+            stats2.original_size += p.len() as u64;
+            plains2.push(p);
+            vb2_count += 1;
+        }
+
+        flush_side(&mut w1, &mut pending1, &mut plains1, gzip_out, level, &mut md5_1)?;
+        flush_side(&mut w2, &mut pending2, &mut plains2, gzip_out, level, &mut md5_2)?;
+
+        if eof1 && eof2 && batch1.is_empty() && batch2.is_empty() {
+            break;
+        }
+    }
+
+    // ---- 两个 Footer 校验 + 最后一块裁剪写出 ----
+    let (os1, _rc1, _fc1) = read_and_verify_footer(&mut r1, vb1_count)?;
+    let (os2, _rc2, _fc2) = read_and_verify_footer(&mut r2, vb2_count)?;
+
+    let trim_to = |plain: &mut Vec<u8>, target: u64, written_before: u64| -> bool {
+        let mut changed = false;
+        while written_before + plain.len() as u64 > target {
+            if plain.last() == Some(&b'\n') {
+                plain.pop();
+                changed = true;
+            } else {
+                break;
+            }
+        }
+        changed
+    };
+
+    let mut written1 = stats1.original_size - pending1.as_ref().map_or(0, |p| p.len() as u64);
+    if let Some(p) = pending1.as_mut() {
+        trim_to(p, os1, written1);
+        written1 += p.len() as u64;
+        md5_1.update(p.as_slice());
+        let out = if gzip_out { gzip_bytes(p, level)? } else { std::mem::take(p) };
+        w1.write_all(&out)?;
+    }
+    let mut written2 = stats2.original_size - pending2.as_ref().map_or(0, |p| p.len() as u64);
+    if let Some(p) = pending2.as_mut() {
+        trim_to(p, os2, written2);
+        written2 += p.len() as u64;
+        md5_2.update(p.as_slice());
+        let out = if gzip_out { gzip_bytes(p, level)? } else { std::mem::take(p) };
+        w2.write_all(&out)?;
+    }
+
+    if written1 != os1 {
+        return Err(GzError::Integrity { expected: os1, actual: written1 });
+    }
+    if written2 != os2 {
+        return Err(GzError::Integrity { expected: os2, actual: written2 });
+    }
+    stats1.vblocks = vb1_count;
+    stats2.vblocks = vb2_count;
+    stats1.content_md5 = md5_1.finalize().into();
+    stats2.content_md5 = md5_2.finalize().into();
+    Ok((stats1, stats2))
 }
 
 /// 只读取并校验 paired 头部，返回元数据与两个子容器字节长度（不读取子容器体）。

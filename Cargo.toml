@@ -1,6 +1,6 @@
 [package]
 name = "genozip-rs"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "教学用基因组数据压缩/解压工具（借鉴 genozip 的分块+列式转置+专用编码+通用压缩思想，自研容器格式）"
 license = "MIT"
@@ -9,7 +9,7 @@ keywords = ["genomics", "compression", "bioinformatics", "fastq", "bam"]
 categories = ["command-line-utilities", "science"]
 
 [[bin]]
-name = "gz"
+name = "grz"
 path = "src/main.rs"
 
 [dependencies]
@@ -22,6 +22,7 @@ flate2 = "1"
 brotli = "7"
 lz4_flex = "0.11"
 crc32fast = "1"
+md-5 = "0.10"
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 rayon = "1"
 libc = "0.2"

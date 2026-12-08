@@ -2,7 +2,7 @@
 use clap::{Parser, Subcommand};
 use flate2::read::MultiGzDecoder;
 use genozip_rs::compress::Strategy;
-use genozip_rs::container::{self, CompressOptions};
+use genozip_rs::container::{self, CompressOptions, Stats};
 use genozip_rs::error::{exit, GzError, GzResult};
 use genozip_rs::parse::bam::{self, BgzfReader, BgzfWriter};
 use genozip_rs::parse::FormatCodec;
@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 #[derive(Parser)]
 #[command(
-    name = "gz",
+    name = "grz",
     version,
     about = "教学用基因组数据压缩/解压工具（VCF/BAM/SAM/FASTQ，借鉴 genozip 思想，自研 .grz 格式）"
 )]
@@ -66,12 +66,19 @@ struct CompressArgs {
     /// 关闭文件级校验和
     #[arg(long)]
     no_checksum: bool,
+    /// 不生成 .grz.md5 分发清单（默认生成：记录 .grz 与内容物的 md5）
+    #[arg(long)]
+    no_md5: bool,
     /// 参考基因组 FASTA（BAM/SAM 启用 ART 差分编码）
     #[arg(long)]
     reference: Option<PathBuf>,
     /// 把参考（zstd 压缩后的 FASTA）内嵌进 .grz；解压时无需再指定 --reference（需配合 --reference）
     #[arg(long, requires = "reference")]
     embed_reference: bool,
+    /// 快速压缩：首块探测各字段最优压缩器、后续块单路编码（省 5 路试探）。
+    /// 比率约 +0.5–2%，压缩更快；适合吞吐优先、可接受轻微体积损失的场景。
+    #[arg(long)]
+    fast: bool,
 }
 
 #[derive(clap::Args)]
@@ -124,7 +131,7 @@ fn main() {
     match run(&cli) {
         Ok(code) => std::process::exit(code),
         Err(e) => {
-            progress::eprintln_wrapped(&format!("gz: {e}"));
+            progress::eprintln_wrapped(&format!("grz: {e}"));
             let code = match e.downcast_ref::<GzError>() {
                 Some(ge) => ge.exit_code(),
                 None => exit::GENERAL_ERROR,
@@ -293,6 +300,132 @@ fn open_input(path: &Path, kind: InputKind, prog: Option<&IoProgress>) -> GzResu
     })
 }
 
+// ------------------------- md5 分发清单 -------------------------
+//
+// 设计：`.grz.md5` 是标准 GNU md5sum 格式的附属清单（`<md5>  <文件名>`，text 模式两空格），
+// 第一行为 .grz 本身（传输完整性），其后每行一个"内容物"（解压明文，等价 `zcat 原文件.gz | md5sum`）。
+// 原则：**md5 锚定内容物而非 gzip 容器字节**——gzip 容器可由任何实现重建，
+// 内容物才是数据的身份。接收方 `md5sum -c`（-p 解压）或 `zcat 解压输出 | md5sum` 即可对账。
+
+/// 流式计算文件内容 md5。
+fn md5_file(path: &Path) -> GzResult<[u8; 16]> {
+    use md5::Digest;
+    let mut f = File::open(path).map_err(|e| {
+        GzError::Io(std::io::Error::new(e.kind(), format!("{}: {e}", path.display())))
+    })?;
+    let mut h = md5::Md5::new();
+    let mut buf = vec![0u8; 1 << 20];
+    loop {
+        let n = f.read(&mut buf).map_err(GzError::Io)?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    Ok(h.finalize().into())
+}
+
+/// 原始文件名 → 解压明文名（去 .gz；与 `decompress -p` 的输出名一致）。
+fn plain_content_name(name: &str) -> String {
+    name.strip_suffix(".gz").map(|s| s.to_string()).unwrap_or_else(|| name.to_string())
+}
+
+/// `<主文件>.md5` 的路径。
+fn sidecar_path(p: &Path) -> PathBuf {
+    let mut s = p.as_os_str().to_os_string();
+    s.push(".md5");
+    PathBuf::from(s)
+}
+
+/// 写 .md5 清单（直接覆盖：它是主文件的附属衍生物，必须与刚写出的主文件同步）。
+fn write_md5_sidecar(out_path: &Path, entries: Vec<(String, String)>) -> GzResult<()> {
+    let mut text = String::new();
+    for (md5, name) in &entries {
+        text.push_str(&format!("{md5}  {name}\n"));
+    }
+    std::fs::write(sidecar_path(out_path), text).map_err(GzError::Io)
+}
+
+/// 解析清单中的"内容行"（文件名不以 `.grz` 结尾的行），返回 (md5hex, 文件名)。
+fn parse_content_lines(text: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let mut it = line.splitn(2, char::is_whitespace);
+        let Some(hex) = it.next() else { continue };
+        let Some(name) = it.next() else { continue };
+        let name = name.trim().trim_start_matches('*');
+        if name.ends_with(".grz") {
+            continue;
+        }
+        out.push((hex.to_ascii_lowercase(), name.to_string()));
+    }
+    out
+}
+
+/// 校验一条内容 md5；通过打印对账信息，不符返回 [`GzError::Md5Mismatch`]。
+fn verify_one_md5(
+    sidecar: &Path,
+    expected_hex: &str,
+    expected_name: &str,
+    actual: &[u8; 16],
+) -> GzResult<()> {
+    let actual_hex = container::md5_hex(actual);
+    if actual_hex == expected_hex {
+        progress::eprintln_wrapped(&format!(
+            "grz: 内容 md5 对账通过 [{expected_name}]: {actual_hex}"
+        ));
+        Ok(())
+    } else {
+        Err(GzError::Md5Mismatch {
+            sidecar: sidecar.display().to_string(),
+            expected: expected_hex.to_string(),
+            actual: actual_hex,
+        })
+    }
+}
+
+/// 单流解压后自动对账：`<输入>.md5` 存在且含内容行才校验，否则静默跳过。
+fn check_content_md5(input: &Path, stats: &Stats) -> GzResult<()> {
+    let sp = sidecar_path(input);
+    let Ok(text) = std::fs::read_to_string(&sp) else { return Ok(()) };
+    let Some((hex, name)) = parse_content_lines(&text).into_iter().next() else { return Ok(()) };
+    verify_one_md5(&sp, &hex, &name, &stats.content_md5)
+}
+
+/// paired 解压后自动对账：两行内容行按名字（plain 名）匹配，名字对不上则按顺序对应。
+fn check_paired_md5(
+    input: &Path,
+    name1: &str,
+    name2: &str,
+    stats1: &Stats,
+    stats2: &Stats,
+) -> GzResult<()> {
+    let sp = sidecar_path(input);
+    let Ok(text) = std::fs::read_to_string(&sp) else { return Ok(()) };
+    let lines = parse_content_lines(&text);
+    if lines.len() < 2 {
+        return Ok(());
+    }
+    let (p1, p2) = (plain_content_name(name1), plain_content_name(name2));
+    let mut e1: Option<(String, String)> = None;
+    let mut e2: Option<(String, String)> = None;
+    for (hex, name) in &lines {
+        if *name == p1 && e1.is_none() {
+            e1 = Some((hex.clone(), name.clone()));
+        } else if *name == p2 && e2.is_none() {
+            e2 = Some((hex.clone(), name.clone()));
+        }
+    }
+    let e1 = e1.unwrap_or_else(|| lines[0].clone());
+    let e2 = e2.unwrap_or_else(|| lines[1].clone());
+    verify_one_md5(&sp, &e1.0, &e1.1, &stats1.content_md5)?;
+    verify_one_md5(&sp, &e2.0, &e2.1, &stats2.content_md5)
+}
+
 // ------------------------- 子命令 -------------------------
 
 fn cmd_compress(a: &CompressArgs, quiet: bool, show_progress: bool) -> anyhow::Result<()> {
@@ -321,6 +454,7 @@ fn cmd_compress(a: &CompressArgs, quiet: bool, show_progress: bool) -> anyhow::R
         checksum: !a.no_checksum,
         reference: reference.clone(),
         embed_reference: a.embed_reference,
+        fast: a.fast,
     };
 
     let out_path = match &a.output {
@@ -341,6 +475,20 @@ fn cmd_compress(a: &CompressArgs, quiet: bool, show_progress: bool) -> anyhow::R
     let stats = res.map_err(anyhow::Error::from)?;
     writer.flush().map_err(anyhow::Error::from)?;
 
+    // md5 分发清单：<out>.md5（GNU md5sum text 格式）。stdout / stdin 输入无法可靠命名时跳过。
+    let mut sidecar_written = false;
+    if !a.no_md5 && out_path.as_os_str() != "-" && !orig_name.is_empty() {
+        let grz_md5 = md5_file(&out_path).map_err(anyhow::Error::from)?;
+        let grz_name =
+            out_path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+        let entries = vec![
+            (container::md5_hex(&grz_md5), grz_name),
+            (container::md5_hex(&stats.content_md5), plain_content_name(&orig_name)),
+        ];
+        write_md5_sidecar(&out_path, entries).map_err(anyhow::Error::from)?;
+        sidecar_written = true;
+    }
+
     if !quiet {
         let ratio = if stats.compressed_size == 0 {
             0.0
@@ -357,6 +505,12 @@ fn cmd_compress(a: &CompressArgs, quiet: bool, show_progress: bool) -> anyhow::R
             stats.vblocks,
             stats.record_count
         ));
+        if sidecar_written {
+            progress::eprintln_wrapped(&format!(
+                "grz: md5 清单 -> {}（.grz 与内容物各一行，接收方 md5sum -c 可验）",
+                sidecar_path(&out_path).display()
+            ));
+        }
     }
     Ok(())
 }
@@ -426,7 +580,7 @@ fn cmd_decompress(a: &DecompressArgs, show_progress: bool) -> anyhow::Result<()>
     let is_bam = hdr.format_id == container::FORMAT_BAM;
     let mode = if is_bam {
         if a.plain_text {
-            progress::eprintln_wrapped("gz: 提示：BAM 输出始终为 BGZF，--plain-text 对其无效");
+            progress::eprintln_wrapped("grz: 提示：BAM 输出始终为 BGZF，--plain-text 对其无效");
         }
         OutMode::Bgzf
     } else if a.plain_text {
@@ -452,22 +606,20 @@ fn cmd_decompress(a: &DecompressArgs, show_progress: bool) -> anyhow::Result<()>
         OutMode::Bgzf => {
             let mut bw = BgzfWriter::new(file_writer);
             container::decompress_parallel(&mut br, &mut bw, reference, a.threads, a.level, false)
-                .and_then(|_| bw.finish().map_err(GzError::Io))
-                .map(|_| ())
+                .and_then(|st| bw.finish().map_err(GzError::Io).map(|()| st))
         }
         OutMode::Gzip => {
             let mut w = file_writer;
             container::decompress_parallel(&mut br, &mut w, reference, a.threads, a.level, true)
-                .map(|_| ())
         }
         OutMode::Plain => {
             let mut w = file_writer;
             container::decompress_parallel(&mut br, &mut w, reference, a.threads, a.level, false)
-                .map(|_| ())
         }
     };
     prog.finish();
-    res.map_err(anyhow::Error::from)?;
+    let stats = res.map_err(anyhow::Error::from)?;
+    check_content_md5(&a.input, &stats).map_err(anyhow::Error::from)?;
     Ok(())
 }
 
@@ -491,7 +643,7 @@ fn cmd_decompress_buffered(a: &DecompressArgs, show_progress: bool) -> anyhow::R
     let is_bam = parsed.header.format_id == container::FORMAT_BAM;
     let mode = if is_bam {
         if a.plain_text {
-            progress::eprintln_wrapped("gz: 提示：BAM 输出始终为 BGZF，--plain-text 对其无效");
+            progress::eprintln_wrapped("grz: 提示：BAM 输出始终为 BGZF，--plain-text 对其无效");
         }
         OutMode::Bgzf
     } else if a.plain_text {
@@ -522,36 +674,20 @@ fn cmd_decompress_buffered(a: &DecompressArgs, show_progress: bool) -> anyhow::R
                 a.level,
                 false,
             )
-            .and_then(|_| bw.finish().map_err(GzError::Io))
-            .map(|_| ())
+            .and_then(|st| bw.finish().map_err(GzError::Io).map(|()| st))
         }
         OutMode::Gzip => {
             let mut w = file_writer;
-            container::decompress_parallel(
-                &container[..],
-                &mut w,
-                reference,
-                a.threads,
-                a.level,
-                true,
-            )
-            .map(|_| ())
+            container::decompress_parallel(&container[..], &mut w, reference, a.threads, a.level, true)
         }
         OutMode::Plain => {
             let mut w = file_writer;
-            container::decompress_parallel(
-                &container[..],
-                &mut w,
-                reference,
-                a.threads,
-                a.level,
-                false,
-            )
-            .map(|_| ())
+            container::decompress_parallel(&container[..], &mut w, reference, a.threads, a.level, false)
         }
     };
     prog.finish();
-    res.map_err(anyhow::Error::from)?;
+    let stats = res.map_err(anyhow::Error::from)?;
+    check_content_md5(&a.input, &stats).map_err(anyhow::Error::from)?;
     Ok(())
 }
 
@@ -561,7 +697,7 @@ fn cmd_decompress_paired_stream(
     a: &DecompressArgs,
     prog: IoProgress,
 ) -> Result<(), GzError> {
-    let (meta, len1, len2) = {
+    let (meta, len1, len2, meta_end) = {
         let mut br = BufReader::with_capacity(1 << 20, &mut f);
         let h = container::read_paired_header(&mut br)?;
         // 头部已消费；后续从当前文件位置继续读子容器。
@@ -570,7 +706,7 @@ fn cmd_decompress_paired_stream(
         f.seek(SeekFrom::Start(pos))?;
         // 头部字节手动计入进度，保证 done 与文件总大小一致。
         prog.add(pos as usize);
-        h
+        (h.0, h.1, h.2, pos)
     };
     let mode = if a.plain_text { OutMode::Plain } else { OutMode::Gzip };
     let gzip = mode == OutMode::Gzip;
@@ -588,21 +724,31 @@ fn cmd_decompress_paired_stream(
             PathBuf::from(out_name_for(&meta.name2, mode)),
         ),
     };
-    let mut br = BufReader::with_capacity(1 << 20, prog.wrap(&mut f));
+    // 双端子容器在文件中顺序排列。注意 `try_clone` 的句柄与原句柄**共享文件偏移**，
+    // 交错读取会互相干扰，因此为第二条流重新打开一个独立句柄（流式路径仅文件输入）。
+    let mut f2 = std::fs::File::open(&a.input).map_err(|e| {
+        GzError::Io(std::io::Error::new(e.kind(), format!("{}: {e}", a.input.display())))
+    })?;
+    f2.seek(SeekFrom::Start(meta_end + len1 as u64))?;
+    let br = BufReader::with_capacity(1 << 20, prog.wrap(&mut f));
+    let br2 = BufReader::with_capacity(1 << 20, prog.wrap(&mut f2));
     let mut w1 = open_write(&o1, a.force)?;
-    let r1 = (&mut br).take(len1 as u64);
-    let res1 = container::decompress_parallel(r1, &mut w1, None, a.threads, a.level, gzip);
-    if let Err(e) = res1 {
-        prog.finish();
-        return Err(e);
-    }
     let mut w2 = open_write(&o2, a.force)?;
-    let r2 = (&mut br).take(len2 as u64);
-    let res2 = container::decompress_parallel(r2, &mut w2, None, a.threads, a.level, gzip);
+    let r1 = br.take(len1 as u64);
+    let r2 = br2.take(len2 as u64);
+    let (stats1, stats2) = match container::decompress_paired_sync(
+        r1, r2, &mut w1, &mut w2, gzip, a.level,
+    ) {
+        Ok(ss) => ss,
+        Err(e) => {
+            prog.finish();
+            return Err(e);
+        }
+    };
     prog.finish();
-    res2?;
+    check_paired_md5(&a.input, &meta.name1, &meta.name2, &stats1, &stats2)?;
     progress::eprintln_wrapped(&format!(
-        "gz: paired 流式解压 -> {} , {}",
+        "grz: paired 流式解压 -> {} , {}",
         o1.display(),
         o2.display()
     ));
@@ -725,7 +871,7 @@ fn cmd_compress_paired(a: &CompressArgs, quiet: bool, show_progress: bool) -> Re
     let name2 = r2.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
     if !is_paired_names(&name1, &name2) {
         progress::eprintln_wrapped(&format!(
-            "gz: 警告：文件名不符合 _1/_2 配对约定: {name1} / {name2}"
+            "grz: 警告：文件名不符合 _1/_2 配对约定: {name1} / {name2}"
         ));
     }
 
@@ -738,6 +884,7 @@ fn cmd_compress_paired(a: &CompressArgs, quiet: bool, show_progress: bool) -> Re
         checksum: !a.no_checksum,
         reference: None,
         embed_reference: false,
+        fast: a.fast,
     };
     let out_path = match &a.output {
         Some(p) => p.clone(),
@@ -764,6 +911,19 @@ fn cmd_compress_paired(a: &CompressArgs, quiet: bool, show_progress: bool) -> Re
     let res = container::compress_paired_stream(r1, r2r, f, fmt1.as_ref(), &opts, &name1, &name2);
     prog.finish();
     let ps = res?;
+
+    // md5 分发清单：.grz + R1 内容物 + R2 内容物（三行）。
+    if !a.no_md5 {
+        let grz_md5 = md5_file(&out_path)?;
+        let grz_name =
+            out_path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+        let entries = vec![
+            (container::md5_hex(&grz_md5), grz_name),
+            (container::md5_hex(&ps.r1.content_md5), plain_content_name(&name1)),
+            (container::md5_hex(&ps.r2.content_md5), plain_content_name(&name2)),
+        ];
+        write_md5_sidecar(&out_path, entries)?;
+    }
 
     if !quiet {
         let total_in = ps.r1.original_size + ps.r2.original_size;
@@ -805,10 +965,14 @@ fn cmd_decompress_paired(buf: &[u8], a: &DecompressArgs) -> Result<(), GzError> 
     };
 
     let mut w1 = open_write(&o1, a.force)?;
-    container::decompress_parallel(&g1[..], &mut w1, None, a.threads, a.level, gzip)?;
     let mut w2 = open_write(&o2, a.force)?;
-    container::decompress_parallel(&g2[..], &mut w2, None, a.threads, a.level, gzip)?;
-    progress::eprintln_wrapped(&format!("gz: paired 解压 -> {} , {}", o1.display(), o2.display()));
+    let (stats1, stats2) = container::decompress_paired_sync(
+        &g1[..], &g2[..], &mut w1, &mut w2, gzip, a.level,
+    )?;
+    if a.input.as_os_str() != "-" {
+        check_paired_md5(&a.input, &meta.name1, &meta.name2, &stats1, &stats2)?;
+    }
+    progress::eprintln_wrapped(&format!("grz: paired 解压 -> {} , {}", o1.display(), o2.display()));
     Ok(())
 }
 

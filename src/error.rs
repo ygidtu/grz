@@ -47,6 +47,9 @@ pub enum GzError {
 
     #[error("输出文件已存在（使用 --force 覆盖）: {0}")]
     OutputExists(String),
+
+    #[error("内容 md5 与清单 {} 不符: 期望 {}, 实际 {}（数据或清单可能损坏/被篡改）", .sidecar, .expected, .actual)]
+    Md5Mismatch { sidecar: String, expected: String, actual: String },
 }
 
 pub type GzResult<T> = Result<T, GzError>;
@@ -68,7 +71,8 @@ impl GzError {
             | GzError::Checksum { .. }
             | GzError::Integrity { .. }
             | GzError::Binary(_)
-            | GzError::NeedsReference(_) => exit::INVALID_GENOZIP_FILE,
+            | GzError::NeedsReference(_)
+            | GzError::Md5Mismatch { .. } => exit::INVALID_GENOZIP_FILE,
             GzError::Io(_) => exit::STREAM,
             _ => exit::GENERAL_ERROR,
         }

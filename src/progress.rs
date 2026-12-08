@@ -184,7 +184,7 @@ fn print_stats(s: &State, now: Instant) {
     let avg = if secs > 0.0 { s.done as f64 / secs } else { 0.0 };
     let total = s.total.map(human_bytes).unwrap_or_else(|| "未知".to_string());
     eprintln_wrapped(&format!(
-        "gz: {}: 已处理 {} / 总计 {}，用时 {:.1}s，平均 {}/s",
+        "grz: {}: 已处理 {} / 总计 {}，用时 {:.1}s，平均 {}/s",
         s.label,
         human_bytes(s.done),
         total,
