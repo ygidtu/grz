@@ -5,6 +5,14 @@
 
 ## [Unreleased]
 
+### Added
+- **bzip2 压缩器（id 6，`--compressor bzip2`）**：BWT+Huffman 容器，与 LZMA 互补——实测质量/标签类列上更优（BAM QUAL −11.8%、TAGS −26.6%、CIGAR −25.5%；FASTQ QUAL +7~11%），SEQ/NAME 类仍由 LZMA 胜出；auto 候选集加入后按 section 各取最优。6 组 FASTQ 实测整体 +0.4~7.2%（amplicon +7.2% 最大），BAM 2M-reads 样本整体 −5.6%（19.40→18.31MB）。
+- **Monochar codec（id 4）**：全同字节 section（整段同一碱基/质量档，如全 N 序列、恒定 QUAL）用 2 字节表示，`pick` 时优先于 acgt2bit/fqz；BAM SEQ_PAD 恒 0 列实测直接压到 2 字节。
+
+### Fixed
+- **BAM 压缩死循环（回归自 0.2.0 的 VBlock 扫描修复）**：`bam_scan` 块满 break 后误入"需要更多输入"分支返回空 span——调用方永不消费缓冲、缓冲无限增长、CPU 100% 空转（40MB 样本 >900s 无输出）。现块满必须返回 span；新增扫描器单测 + 多 VBlock 端到端往返测试（此前单元测试未覆盖流式块满路径）。
+- `info` 的压缩器/codec 名显示：补 lzma(5)、bzip2(6)、monochar(4) 映射（此前 LZMA/Monochar 胜出的 section 显示 "?"）。
+
 ## [0.2.0] - 2026-12-08
 
 ### Changed

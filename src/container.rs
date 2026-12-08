@@ -233,6 +233,7 @@ fn compress_section_candidates(
                 Compressor::Lz4,
                 Compressor::Zstd,
                 Compressor::Lzma,
+                Compressor::Bzip2,
             ] {
                 consider(picked, comp)?;
             }
@@ -975,6 +976,7 @@ fn comp_name(id: u8) -> &'static str {
         3 => "lz4",
         4 => "zstd",
         5 => "lzma",
+        6 => "bzip2",
         _ => "?",
     }
 }

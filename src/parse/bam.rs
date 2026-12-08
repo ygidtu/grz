@@ -575,6 +575,7 @@ fn bam_scan(buf: &[u8], max_bytes: usize, final_chunk: bool) -> GzResult<VblockS
     };
     let mut o = o0;
     let mut records = 0usize;
+    let mut block_full = false;
     while o + 4 <= buf.len() {
         let bs = u32::from_le_bytes(buf[o..o + 4].try_into().unwrap()) as usize;
         if o + 4 + bs > buf.len() {
@@ -585,13 +586,19 @@ fn bam_scan(buf: &[u8], max_bytes: usize, final_chunk: bool) -> GzResult<VblockS
             return Ok(VblockSpan { bytes: 0, records: 0 });
         }
         if records > 0 && o + 4 + bs > max_bytes {
+            block_full = true;
             break;
         }
         o += 4 + bs;
         records += 1;
     }
-    // 循环退出 = 缓冲剩余不足 4 字节：非末尾 → 需要更多输入
-    //（块满的收尾已在循环内 break；header-only/残片场景由 final_chunk 分支收尾）
+    // 块满 → 在记录边界收尾。必须返回 span：否则调用方永不消费缓冲，
+    // 缓冲无限增长、重复扫描（历史 bug：BAM 压缩 100% CPU 死循环）。
+    if block_full {
+        return Ok(VblockSpan { bytes: o, records });
+    }
+    // 循环自然退出（缓冲剩余 <4 字节，放不下一个 block_size 前缀）：
+    // 非末尾 → 需要更多输入；末尾 → 收尾（残片场景由 final_chunk 分支处理）
     if !final_chunk {
         return Ok(VblockSpan { bytes: 0, records: 0 });
     }
@@ -1023,6 +1030,72 @@ mod tests {
         let mid = z.len() / 2;
         z[mid] ^= 0xFF;
         assert!(bgzf_decompress(&z).is_err());
+    }
+
+    #[test]
+    fn bam_scan_block_full_returns_span() {
+        // 合成 BAM：100 条 × ~160B ≈ 16KB，max_bytes=4KB → 必触发块满路径。
+        // 历史 bug：块满 break 落入 need-more 分支返回 bytes:0 → 调用方永不消费缓冲、死循环。
+        let recs: Vec<BamRecord> = (0..100)
+            .map(|i| BamRecord {
+                read_name: format!("r{i}\0").into_bytes(),
+                flag: 0,
+                ref_id: 0,
+                pos: i * 10,
+                mapq: 60,
+                bin: 4681,
+                next_ref_id: -1,
+                next_pos: -1,
+                tlen: 0,
+                cigar: vec![100 << 4],
+                seq: vec![b'A'; 100],
+                seq_pad: 0,
+                qual: vec![30; 100],
+                tags: Vec::new(),
+            })
+            .collect();
+        let d = BamData {
+            header: BamHeader {
+                text: "@HD\tVN:1.6\n@SQ\tSN:chr1\tLN:100000\n".to_string(),
+                refs: vec![("chr1".to_string(), 100000)],
+            },
+            records: recs,
+        };
+        let raw = bam_to_raw(&d);
+        assert!(raw.len() > 8192, "测试数据应超过两个块: {}", raw.len());
+        // 非末尾 + 块满 → 必须返回非零 span
+        let span = bam_scan(&raw, 4096, false).unwrap();
+        assert!(
+            span.bytes > 0 && span.bytes <= 4096 + 256,
+            "块满必须返回 span，实际 {span:?}"
+        );
+        assert!(span.records > 0);
+        // final_chunk 不绕过 max_bytes：块满仍一块一收尾（剩余由调用方下一轮消费）
+        let span2 = bam_scan(&raw, 4096, true).unwrap();
+        assert!(
+            span2.bytes > 0 && span2.bytes <= 4096 + 256,
+            "final_chunk 块满也应返回一块 span，实际 {span2:?}"
+        );
+        // max_bytes 足够大 + 末尾 → 全部消费
+        let span3 = bam_scan(&raw, 1 << 20, true).unwrap();
+        assert_eq!(span3.bytes, raw.len());
+        assert_eq!(span3.records, 100);
+    }
+
+    #[test]
+    fn bam_container_multivblock_roundtrip() {
+        // >64KB 合成 BAM + 小 VBlock → 走流式扫描的块满路径，端到端字节级一致。
+        let bgzf = crate::synth::synth_bam(5_000, 60, 13);
+        let raw = bgzf_decompress(&bgzf).unwrap();
+        assert!(raw.len() > 65536, "测试数据应超过一个读取块: {}", raw.len());
+        let opts = crate::container::CompressOptions {
+            vblock_bytes: 4096,
+            threads: 2,
+            ..crate::container::CompressOptions::default()
+        };
+        let c = crate::container::compress(&raw, &Bam, &opts).unwrap();
+        let back = crate::container::decompress(&c).unwrap();
+        assert_eq!(back, raw);
     }
 
     #[test]
