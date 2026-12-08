@@ -15,6 +15,7 @@ pub enum Codec {
     Delta,
     Acgt2bit,
     Fqz,
+    Monochar,
 }
 
 impl Codec {
@@ -24,6 +25,7 @@ impl Codec {
             Codec::Delta => 1,
             Codec::Acgt2bit => 2,
             Codec::Fqz => 3,
+            Codec::Monochar => 4,
         }
     }
 
@@ -33,12 +35,23 @@ impl Codec {
             1 => Ok(Codec::Delta),
             2 => Ok(Codec::Acgt2bit),
             3 => Ok(Codec::Fqz),
+            4 => Ok(Codec::Monochar),
             _ => Err(GzError::InvalidFile(format!("未知 codec id={id}"))),
         }
     }
 
+    /// 全部字节相同？（Monochar 判据，含空段不算）
+    #[inline]
+    fn is_monochar(data: &[u8]) -> bool {
+        !data.is_empty() && data.windows(2).all(|w| w[0] == w[1])
+    }
+
     /// 根据数据内容自动挑选最合适的编码（类似 genozip 的 assign_best_codec）。
     pub fn pick(data: &[u8]) -> Codec {
+        // 全同字节（如整段同一碱基/同一质量档）→ 2 字节表示，优于任何字母表打包。
+        if Self::is_monochar(data) {
+            return Codec::Monochar;
+        }
         if !data.is_empty() && data.iter().all(|&b| matches!(b, b'A' | b'C' | b'G' | b'T')) {
             return Codec::Acgt2bit;
         }
@@ -100,6 +113,17 @@ impl Codec {
                 }
             }
             Codec::Fqz => fqz_encode(data),
+            Codec::Monochar => {
+                // 标志字节：1=全同（后随该字节），0=回退原始（防御性，保证可逆）。
+                if Self::is_monochar(data) {
+                    Ok(vec![1, data[0]])
+                } else {
+                    let mut out = Vec::with_capacity(1 + data.len());
+                    out.push(0);
+                    out.extend_from_slice(data);
+                    Ok(out)
+                }
+            }
         }
     }
 
@@ -148,6 +172,21 @@ impl Codec {
                 }
             }
             Codec::Fqz => fqz_decode(buf, recon_len),
+            Codec::Monochar => {
+                if buf.is_empty() {
+                    return Err(GzError::Codec("Monochar 数据为空".into()));
+                }
+                match buf[0] {
+                    0 => Ok(buf[1..].to_vec()),
+                    1 => {
+                        if buf.len() < 2 {
+                            return Err(GzError::Codec("Monochar 缺少字符字节".into()));
+                        }
+                        Ok(vec![buf[1]; recon_len])
+                    }
+                    other => Err(GzError::Codec(format!("Monochar 非法标志字节 {other}"))),
+                }
+            }
         }
     }
 }
@@ -320,6 +359,20 @@ mod tests {
         }
         rt(Codec::Fqz, &q2);
         rt(Codec::Fqz, &[]);
+    }
+
+    #[test]
+    fn monochar_roundtrip() {
+        rt(Codec::Monochar, b"DDDDDDDDDD");
+        rt(Codec::Monochar, b"A");
+        rt(Codec::Monochar, b"\x00\x00\x00");
+        // 非全同 → 回退原始路径，仍可逆
+        rt(Codec::Monochar, b"AB");
+        rt(Codec::Monochar, &[]);
+        // pick：全同字节优先于 acgt2bit/fqz
+        assert_eq!(Codec::pick(b"AAAA"), Codec::Monochar);
+        assert_eq!(Codec::pick(b"DDDD"), Codec::Monochar);
+        assert_eq!(Codec::pick(b"ACGT"), Codec::Acgt2bit);
     }
 
     #[test]

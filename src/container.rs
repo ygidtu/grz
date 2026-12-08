@@ -214,8 +214,9 @@ fn compress_section_candidates(
         Strategy::Auto => {
             let picked = Codec::pick(data);
             // 候选：(picked × 各压缩器) + (Raw, Lzma)。
-            // 注意 LZMA 慢于其他候选，但比率在列式数据上最优；
-            // 档位由 level 决定（默认 6——9e 单流内存 ~700MB，并行下不可行）。
+            // 实测（6 组数据）：按形态补充 Delta/Raw codec 候选零收益、耗时 +30%，已回退。
+            // LZMA 慢于其他候选，但比率在列式数据上最优；
+            // 档位由 level 决定（默认 6——9e 单流内存 ~700MB，并行不可行）。
             let mut best: Option<(Codec, Compressor, Vec<u8>)> = None;
             let mut consider = |codec: Codec, comp: Compressor| -> GzResult<()> {
                 let transformed = codec.encode(data)?;
@@ -962,6 +963,7 @@ fn codec_name(id: u8) -> &'static str {
         1 => "delta",
         2 => "acgt2bit",
         3 => "fqz",
+        4 => "monochar",
         _ => "?",
     }
 }
@@ -972,6 +974,7 @@ fn comp_name(id: u8) -> &'static str {
         2 => "brotli",
         3 => "lz4",
         4 => "zstd",
+        5 => "lzma",
         _ => "?",
     }
 }
