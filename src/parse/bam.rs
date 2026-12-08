@@ -581,13 +581,19 @@ fn bam_scan(buf: &[u8], max_bytes: usize, final_chunk: bool) -> GzResult<VblockS
             if final_chunk {
                 return Err(GzError::Binary("BAM 末尾记录不完整（疑似损坏）".into()));
             }
-            break; // 记录不完整，等待更多输入
+            // 记录不完整：需要更多输入（而非把已累积的部分当成一个 VBlock）
+            return Ok(VblockSpan { bytes: 0, records: 0 });
         }
         if records > 0 && o + 4 + bs > max_bytes {
             break;
         }
         o += 4 + bs;
         records += 1;
+    }
+    // 循环退出 = 缓冲剩余不足 4 字节：非末尾 → 需要更多输入
+    //（块满的收尾已在循环内 break；header-only/残片场景由 final_chunk 分支收尾）
+    if !final_chunk {
+        return Ok(VblockSpan { bytes: 0, records: 0 });
     }
     Ok(VblockSpan { bytes: o, records })
 }

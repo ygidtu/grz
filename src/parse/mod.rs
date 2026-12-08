@@ -119,6 +119,12 @@ pub fn scan_text_vblock(buf: &[u8], max_bytes: usize, final_chunk: bool) -> Vblo
             records += 1;
         }
         i += 1;
+        // 缓冲用尽且块未满、非末尾 → 需要更多输入。
+        // 否则会把每次 read 到的 64KB 当成一个 VBlock（历史 bug：--vblock-mb 形同虚设，
+        // LZMA 等大上下文压缩器只拿到 64KB 窗口，比率损失严重）。
+        if i == buf.len() && !final_chunk && bytes < max_bytes {
+            return VblockSpan { bytes: 0, records: 0 };
+        }
     }
     // 末尾无换行的残行：仅在 final_chunk 时计入（否则等待更多输入）。
     if final_chunk && bytes < buf.len() && (records == 0 || bytes <= max_bytes) {
@@ -147,6 +153,11 @@ pub fn scan_fastq_vblock(buf: &[u8], max_bytes: usize, final_chunk: bool) -> Vbl
                         i = buf.len();
                         lines += 1;
                     } else {
+                        // 行未完成（缓冲末尾无换行）→ 需要更多输入。
+                        // 否则会把每次 read 到的 64KB 当成一个 VBlock（历史 bug）。
+                        if !final_chunk {
+                            return VblockSpan { bytes: 0, records: 0 };
+                        }
                         complete = false;
                         break;
                     }
@@ -156,8 +167,13 @@ pub fn scan_fastq_vblock(buf: &[u8], max_bytes: usize, final_chunk: bool) -> Vbl
         if !complete || lines < 4 {
             break;
         }
+        // 块满 → 在记录边界收尾
         if records > 0 && i > max_bytes {
             break;
+        }
+        // 缓冲用尽且块未满、非末尾 → 需要更多输入（同上：避免 64KB 小 VBlock）
+        if i >= buf.len() && !final_chunk {
+            return VblockSpan { bytes: 0, records: 0 };
         }
         bytes = i;
         records += 1;
@@ -222,4 +238,29 @@ pub fn split_at_newlines(raw: &[u8], block: usize) -> Vec<(usize, usize)> {
         ranges.push((0, raw.len()));
     }
     ranges
+}
+
+#[cfg(test)]
+mod scan_fix_tests {
+    use super::*;
+
+    #[test]
+    fn scan_4mb_vblock_produces_4mb_span() {
+        // 13000 条 ORF 风格 reads（336B/条 ≈ 4.4MB），vblock_bytes = 4MB
+        let mut data = Vec::new();
+        for i in 0..13000 {
+            data.extend_from_slice(
+                format!("@E250222804L1C001R0020000{i:04}/1\n{}\n+\n{}\n",
+                        "ACGT".repeat(38), "!".repeat(152)).as_bytes(),
+            );
+        }
+        let max_bytes = 4 * 1024 * 1024;
+        let span = scan_fastq_vblock(&data, max_bytes, false);
+        println!("span.bytes={} span.records={} data.len={}", span.bytes, span.records, data.len());
+        assert!(
+            span.bytes > 3 * 1024 * 1024,
+            "VBlock 应接近 4MB，实际 {} 字节 —— scan 在缓冲区末尾提前截断",
+            span.bytes
+        );
+    }
 }

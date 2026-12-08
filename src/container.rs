@@ -187,43 +187,78 @@ pub struct ParsedContainer {
 
 // ------------------------- 编码单个 VBlock -------------------------
 
-/// 按 `--fast` 选择器结果或压缩策略，对一个已 codec 编码的 section 选压缩器并压缩。
-/// `winners` 为 Some 时走单路（探测得到的胜者），None 时走策略（auto=5 路取最小）。
-#[inline]
-fn compress_section(
-    encoded: &[u8],
+/// 对一个 section 的原始数据评估候选 (codec, compressor) 组合，返回最优。
+/// 候选集：`Codec::pick` 的变换 × 各压缩器 + (Raw, Lzma)——
+/// 列式原始字节对 LZMA 更友好（实测 ORF SEQ：raw+LZMA-9e 3.0MB vs 2bit+brotli 5.79MB）。
+/// `--fast` 时 winners 提供首块探测的胜者组合（单路，免重复试探）。
+fn compress_section_candidates(
+    data: &[u8],
     kind: u8,
     strategy: &Strategy,
-    winners: Option<&HashMap<u8, Compressor>>,
+    winners: Option<&HashMap<u8, (Codec, Compressor)>>,
     level: u32,
-) -> GzResult<(Compressor, Vec<u8>)> {
-    match winners {
-        Some(w) => {
-            let c = w.get(&kind).copied().unwrap_or(Compressor::Zstd);
-            Ok((c, c.encode(encoded, level)?))
+) -> GzResult<(Codec, Compressor, Vec<u8>)> {
+    // --fast：探测记录的胜者组合，单路编码
+    if let Some(&(codec, comp)) = winners.and_then(|m| m.get(&kind)) {
+        let transformed = codec.encode(data)?;
+        let payload = comp.encode(&transformed, level)?;
+        return Ok((codec, comp, payload));
+    }
+    match strategy {
+        Strategy::Fixed(comp) => {
+            let codec = Codec::pick(data);
+            let transformed = codec.encode(data)?;
+            let payload = comp.encode(&transformed, level)?;
+            Ok((codec, *comp, payload))
         }
-        None => strategy.compress(encoded, level),
+        Strategy::Auto => {
+            let picked = Codec::pick(data);
+            // 候选：(picked × 各压缩器) + (Raw, Lzma)。
+            // 注意 LZMA 慢于其他候选，但比率在列式数据上最优；
+            // 档位由 level 决定（默认 6——9e 单流内存 ~700MB，并行下不可行）。
+            let mut best: Option<(Codec, Compressor, Vec<u8>)> = None;
+            let mut consider = |codec: Codec, comp: Compressor| -> GzResult<()> {
+                let transformed = codec.encode(data)?;
+                let payload = comp.encode(&transformed, level)?;
+                if best.as_ref().map_or(true, |(_, _, p)| payload.len() < p.len()) {
+                    best = Some((codec, comp, payload));
+                }
+                Ok(())
+            };
+            for comp in [
+                Compressor::Stored,
+                Compressor::Flate,
+                Compressor::Brotli,
+                Compressor::Lz4,
+                Compressor::Zstd,
+                Compressor::Lzma,
+            ] {
+                consider(picked, comp)?;
+            }
+            // (Raw, Lzma)：跳过 codec 变换，原始 section 字节直接进 LZMA
+            consider(Codec::Raw, Compressor::Lzma)?;
+            Ok(best.expect("候选非空"))
+        }
     }
 }
 
-/// `--fast` 探测：对一个块逐 section 跑策略选优（auto=5 路），记录 kind → 胜者压缩器。
+/// `--fast` 探测：对一个块逐 section 评估候选组合，记录 kind → 胜者 (codec, compressor)。
 /// `mate` 非空时用 paired section（R2 侧），保证探测的是实际会编码的 section 形态。
 fn probe_selectors(
     block: &[u8],
     mate: Option<&[u8]>,
     fmt: &dyn FormatCodec,
     opts: &CompressOptions,
-) -> GzResult<HashMap<u8, Compressor>> {
+) -> GzResult<HashMap<u8, (Codec, Compressor)>> {
     let sections = match mate {
         Some(m) => fmt.to_sections_paired(block, m)?,
         None => fmt.to_sections(block)?,
     };
     let mut winners = HashMap::with_capacity(sections.len());
     for sec in &sections {
-        let codec = Codec::pick(&sec.data);
-        let encoded = codec.encode(&sec.data)?;
-        let (comp, _) = opts.strategy.compress(&encoded, opts.level)?;
-        winners.insert(sec.kind, comp);
+        let (codec, comp, _) =
+            compress_section_candidates(&sec.data, sec.kind, &opts.strategy, None, opts.level)?;
+        winners.insert(sec.kind, (codec, comp));
     }
     Ok(winners)
 }
@@ -234,16 +269,14 @@ fn encode_vblock(
     input: &[u8],
     fmt: &dyn FormatCodec,
     opts: &CompressOptions,
-    winners: Option<&HashMap<u8, Compressor>>,
+    winners: Option<&HashMap<u8, (Codec, Compressor)>>,
 ) -> GzResult<(Vec<u8>, u64)> {
     let sections = fmt.to_sections(input)?;
     let mut body = Vec::new();
     let mut digest_in = Vec::new();
     for sec in &sections {
-        let codec = Codec::pick(&sec.data);
-        let encoded = codec.encode(&sec.data)?;
-        let (comp, payload) =
-            compress_section(&encoded, sec.kind, &opts.strategy, winners, opts.level)?;
+        let (codec, comp, payload) =
+            compress_section_candidates(&sec.data, sec.kind, &opts.strategy, winners, opts.level)?;
         digest_in.extend_from_slice(&sec.data);
         body.push(sec.kind);
         body.push(codec.id());
@@ -322,7 +355,7 @@ pub fn compress_stream<R: Read, W: Write>(
     let mut vb_i: u32 = 0;
     let mut batch: Vec<(u32, u32, Vec<u8>)> = Vec::new();
     // `--fast` 选择器：首块探测出的 kind→胜者压缩器（只读，供后续块单路编码）。
-    let mut winners: Option<HashMap<u8, Compressor>> = None;
+    let mut winners: Option<HashMap<u8, (Codec, Compressor)>> = None;
 
     loop {
         // 读取更多输入，尽量凑到一个可扫描的块
@@ -421,7 +454,7 @@ fn flush_batch<W: Write>(
     batch: &mut Vec<(u32, u32, Vec<u8>)>,
     fmt: &dyn FormatCodec,
     opts: &CompressOptions,
-    winners: Option<&HashMap<u8, Compressor>>,
+    winners: Option<&HashMap<u8, (Codec, Compressor)>>,
     index: &mut Vec<(u64, u64, u32, u64)>,
     out_pos: &mut u64,
     stats: &mut Stats,
@@ -1301,16 +1334,14 @@ fn encode_vblock_paired(
     mate: &[u8],
     fmt: &dyn FormatCodec,
     opts: &CompressOptions,
-    winners: Option<&HashMap<u8, Compressor>>,
+    winners: Option<&HashMap<u8, (Codec, Compressor)>>,
 ) -> GzResult<(Vec<u8>, u64)> {
     let sections = fmt.to_sections_paired(input, mate)?;
     let mut digest_in = Vec::new();
     let mut body = Vec::new();
     for sec in &sections {
-        let codec = Codec::pick(&sec.data);
-        let encoded = codec.encode(&sec.data)?;
-        let (comp, payload) =
-            compress_section(&encoded, sec.kind, &opts.strategy, winners, opts.level)?;
+        let (codec, comp, payload) =
+            compress_section_candidates(&sec.data, sec.kind, &opts.strategy, winners, opts.level)?;
         digest_in.extend_from_slice(&sec.data);
         body.push(sec.kind);
         body.push(codec.id());
@@ -1417,8 +1448,8 @@ pub fn compress_paired_stream<R1: Read, R2: Read, W: Write + Seek>(
     let mut batch: Vec<(Vec<u8>, Vec<u8>, usize)> = Vec::new();
     let mut eof = false;
     // `--fast` 选择器：R1/R2 各自首块探测出的 kind→胜者压缩器（只读）。
-    let mut winners1: Option<HashMap<u8, Compressor>> = None;
-    let mut winners2: Option<HashMap<u8, Compressor>> = None;
+    let mut winners1: Option<HashMap<u8, (Codec, Compressor)>> = None;
+    let mut winners2: Option<HashMap<u8, (Codec, Compressor)>> = None;
 
     loop {
         if !eof {
