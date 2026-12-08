@@ -54,7 +54,9 @@ struct CompressArgs {
     /// 覆盖格式检测：fastq | sam | bam | vcf
     #[arg(long)]
     format: Option<String>,
-    #[arg(long, default_value_t = 4.0)]
+    /// VBlock 大小（MB）。0（默认）= 自适应：输入磁盘大小/128，钳制 [4, 64]MB——
+    /// 大 VBlock 给 LZMA/bzip2 更多上下文（BAM 实测 4→64MB 比率 −5%），/128 保证并行度。
+    #[arg(long, default_value_t = 0.0)]
     vblock_mb: f64,
     #[arg(long, default_value = "auto")]
     compressor: String,
@@ -428,6 +430,27 @@ fn check_paired_md5(
 
 // ------------------------- 子命令 -------------------------
 
+/// 解析 VBlock 字节数：`explicit_mb > 0` 时直接用；否则自适应——
+/// 输入磁盘大小 / 128，钳制 [4MB, 64MB]。
+/// 依据：大 VBlock 给 LZMA/bzip2 更长上下文（BAM 实测 4→64MB 比率 −5%，
+/// 64MB 为饱和点）；/128 保证 ≥128 个 VBlock 供多线程；4MB 下限保持小文件
+/// 的并行度与低内存（与旧默认一致）。stdin（大小未知）回退 4MB。
+fn resolve_vblock_bytes(explicit_mb: f64, input_bytes: u64) -> usize {
+    const MIN: usize = 4 * 1024 * 1024;
+    const MAX: usize = 64 * 1024 * 1024;
+    if explicit_mb > 0.0 {
+        return (explicit_mb.max(0.001) * 1024.0 * 1024.0) as usize;
+    }
+    if input_bytes == 0 {
+        return MIN;
+    }
+    ((input_bytes / 128) as usize).clamp(MIN, MAX)
+}
+
+fn file_size_or_zero(p: &std::path::Path) -> u64 {
+    std::fs::metadata(p).map(|m| m.len()).unwrap_or(0)
+}
+
 fn cmd_compress(a: &CompressArgs, quiet: bool, show_progress: bool) -> anyhow::Result<()> {
     if a.paired {
         return cmd_compress_paired(a, quiet, show_progress).map_err(anyhow::Error::from);
@@ -446,8 +469,13 @@ fn cmd_compress(a: &CompressArgs, quiet: bool, show_progress: bool) -> anyhow::R
     let mut br = BufReader::with_capacity(1 << 20, reader);
 
     let strategy = Strategy::parse(&a.compressor).map_err(anyhow::Error::from)?;
+    let input_bytes = if a.input.as_os_str() == "-" {
+        0
+    } else {
+        file_size_or_zero(&a.input)
+    };
     let opts = CompressOptions {
-        vblock_bytes: (a.vblock_mb.max(0.001) * 1024.0 * 1024.0) as usize,
+        vblock_bytes: resolve_vblock_bytes(a.vblock_mb, input_bytes),
         strategy,
         level: a.level,
         threads: a.threads,
@@ -876,8 +904,9 @@ fn cmd_compress_paired(a: &CompressArgs, quiet: bool, show_progress: bool) -> Re
     }
 
     let strategy = Strategy::parse(&a.compressor)?;
+    let input_bytes = file_size_or_zero(&a.input) + file_size_or_zero(r2);
     let opts = CompressOptions {
-        vblock_bytes: (a.vblock_mb.max(0.001) * 1024.0 * 1024.0) as usize,
+        vblock_bytes: resolve_vblock_bytes(a.vblock_mb, input_bytes),
         strategy,
         level: a.level,
         threads: a.threads,
