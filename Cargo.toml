@@ -39,10 +39,22 @@ criterion = { version = "0.5", features = ["html_reports"] }
 name = "genomics"
 harness = false
 
+# ---- dev/test 构建：体积 + 链接速度优化 ----
+# 本 crate 保留"行号级"调试信息（panic 回溯仍带行号），第三方依赖则完全去掉调试信息：
+# 依赖产物（target/*/deps 的大头）通常数 GB，去符号后显著瘦身且链接更快；调试时依然可
+# step 进本 crate 代码，只是不进 rayon/brotli 等依赖内部（一般也不需要）。
+[profile.dev]
+debug = 1                # 1 = line-tables-only（默认 2 为完整 DWARF）；如需极限小巧可改 0
+incremental = true       # 增量编译，加速日常重编译
+
+[profile.dev.package."*"]
+debug = 0                # 第三方依赖不带调试信息
+
 [profile.release]
 opt-level = 3
 lto = "fat"
 codegen-units = 1
+# strip = true           # 可选：剥离符号进一步缩小发布二进制（代价：崩溃栈无符号名）
 
 [profile.bench]
 opt-level = 3
