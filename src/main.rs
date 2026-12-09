@@ -259,7 +259,6 @@ fn pick_format(
         "fastq" | "fq" => {
             let codec: Box<dyn FormatCodec> = match reference {
                 Some(r) => {
-                    eprintln!("grz: 构建参考 minimizer 索引（一次性；基因组级约分钟级）…");
                     Box::new(genozip_rs::parse::fastq::FastqWithRef::for_compress(r.clone())?)
                 }
                 None => Box::new(genozip_rs::parse::fastq::Fastq),
@@ -269,7 +268,6 @@ fn pick_format(
         "fastq.gz" | "fq.gz" => {
             let codec: Box<dyn FormatCodec> = match reference {
                 Some(r) => {
-                    eprintln!("grz: 构建参考 minimizer 索引（一次性；基因组级约分钟级）…");
                     Box::new(genozip_rs::parse::fastq::FastqWithRef::for_compress(r.clone())?)
                 }
                 None => Box::new(genozip_rs::parse::fastq::Fastq),

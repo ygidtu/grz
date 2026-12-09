@@ -15,9 +15,12 @@
 //! 150bp 读 ~60 次二分查找 ≈ 150μs/读/核。小参考（ORF 文库/扩增子，<100Mb）索引
 //! 驻留缓存，快一个数量级。后续可换哈希表/最小化去重提速（见 PLAN 注记）。
 
-use crate::error::GzResult;
+use crate::error::{GzError, GzResult};
 use crate::reference::Reference;
 use rayon::prelude::*;
+use std::fs::File;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
 
 /// k-mer 长度（20 碱基 = 40bit 规范编码）
 pub const K: usize = 20;
@@ -27,6 +30,9 @@ pub const W: usize = 8;
 pub const STRIDE: usize = 4;
 /// 重复过滤阈值：命中数超过它的 minimizer key 整体丢弃
 pub const MAX_HITS: usize = 16;
+/// 索引磁盘缓存格式版本（Entry 布局或索引参数变更时 bump，旧缓存自动作废）
+pub const CACHE_VERSION: u32 = 1;
+const CACHE_MAGIC: [u8; 8] = *b"GRZRIDX\x01";
 /// 错配率上限：mm ≤ max(2, n/4) 才接受对齐（v1 只支持替换）
 pub const MM_DENOM: usize = 4;
 
@@ -109,7 +115,10 @@ fn window_minimizer(seq: &[u8], p: usize) -> Option<(u64, usize)> {
     best
 }
 
-/// 索引条目：minimizer key + 参考位置。16B（对齐填充），按 key 排序存放。
+/// 索引条目：minimizer key + 参考位置。16B，按 key 排序存放。
+/// `#[repr(C)]`：无填充、布局固定——磁盘缓存按原始字节读写（repr(C) + POD +
+/// 全初始化字段，raw 字节转写的 soundness 前提全部满足）。
+#[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Entry {
     pub key: u64,
@@ -123,6 +132,8 @@ pub struct RefIndex {
     entries: Vec<Entry>,
     /// contig 名 → 索引（与 [`Reference`] 的 contig 顺序一致）
     pub contig_names: Vec<String>,
+    /// 参考内容摘要（缓存自校验：加载时与当前参考比对，防错用/防损坏）
+    pub ref_digest: u64,
 }
 
 impl RefIndex {
@@ -183,7 +194,165 @@ impl RefIndex {
         Ok(RefIndex {
             entries,
             contig_names: reference.contigs.iter().map(|(n, _)| n.clone()).collect(),
+            ref_digest: reference.digest(),
         })
+    }
+
+    // ------------------------- 索引磁盘缓存 -------------------------
+
+    /// 缓存目录：`$XDG_CACHE_HOME/grz`，未设则 `~/.cache/grz`。
+    fn cache_dir() -> Option<PathBuf> {
+        let base = std::env::var_os("XDG_CACHE_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))?;
+        Some(base.join("grz"))
+    }
+
+    /// 缓存文件路径：key = xxh3(参考摘要 ‖ 格式版本 ‖ 索引参数)。
+    /// 参考不同 / 参数变更 / 格式升级 → 文件名不同，天然不会错命中。
+    pub fn cache_path(reference: &Reference) -> Option<PathBuf> {
+        let dir = Self::cache_dir()?;
+        let mut h = xxhash_rust::xxh3::Xxh3::new();
+        h.update(&reference.digest().to_le_bytes());
+        h.update(&(CACHE_VERSION as u64).to_le_bytes());
+        h.update(&[K as u8, W as u8, STRIDE as u8, MAX_HITS as u8]);
+        Some(dir.join(format!("refidx-{:016x}.bin", h.digest())))
+    }
+
+    /// 构建或命中缓存。未命中：构建后原子写缓存（tmp+rename）；
+    /// 命中但校验失败（截断/损坏/参数或参考不符）：自动重建并覆盖。
+    /// 返回 (索引, 是否来自缓存)。
+    pub fn build_cached(reference: &Reference) -> GzResult<(RefIndex, bool)> {
+        if let Some(p) = Self::cache_path(reference) {
+            if p.exists() {
+                match Self::load(&p, reference) {
+                    Ok(idx) => return Ok((idx, true)),
+                    Err(e) => eprintln!("grz: 索引缓存校验失败（{e}），重建"),
+                }
+            }
+        }
+        let idx = RefIndex::build(reference)?;
+        if let Some(p) = Self::cache_path(reference) {
+            if let Err(e) = idx.save(&p) {
+                eprintln!("grz: 索引缓存写入失败（{e}），本次不使用缓存");
+            }
+        }
+        Ok((idx, false))
+    }
+
+    /// 写盘（原子：同目录 tmp + rename）。布局：
+    /// 头部 48B（magic‖digest‖version‖K/W/STRIDE/MAX_HITS‖n_entries‖n_contigs‖names_len）
+    /// ‖ contig 名（\0 分隔）‖ 补齐到 8 对齐 ‖ entries 原始字节（repr(C) 16B/条）。
+    pub fn save(&self, path: &Path) -> GzResult<()> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let tmp = path.with_extension(format!("bin.tmp{}", std::process::id()));
+        let mut names = Vec::new();
+        for n in &self.contig_names {
+            names.extend_from_slice(n.as_bytes());
+            names.push(0);
+        }
+        let pad = (8 - names.len() % 8) % 8;
+        let mut hdr = [0u8; 48];
+        hdr[0..8].copy_from_slice(&CACHE_MAGIC);
+        hdr[8..16].copy_from_slice(&self.ref_digest.to_le_bytes());
+        hdr[16..20].copy_from_slice(&CACHE_VERSION.to_le_bytes());
+        hdr[20] = K as u8;
+        hdr[21] = W as u8;
+        hdr[22] = STRIDE as u8;
+        hdr[23] = MAX_HITS as u8;
+        hdr[24..32].copy_from_slice(&(self.entries.len() as u64).to_le_bytes());
+        hdr[32..40].copy_from_slice(&(self.contig_names.len() as u64).to_le_bytes());
+        hdr[40..48].copy_from_slice(&(names.len() as u64).to_le_bytes());
+        let mut f = File::create(&tmp)?;
+        f.write_all(&hdr)?;
+        f.write_all(&names)?;
+        if pad > 0 {
+            f.write_all(&[0u8; 8][..pad])?;
+        }
+        // entries：repr(C) POD 全初始化字段，raw 字节转写 sound（本地缓存同架构读写）
+        let bytes: &[u8] = unsafe {
+            std::slice::from_raw_parts(
+                self.entries.as_ptr() as *const u8,
+                self.entries.len() * std::mem::size_of::<Entry>(),
+            )
+        };
+        f.write_all(bytes)?;
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    }
+
+    /// 从磁盘加载并全量校验（magic/version/参数/参考摘要/contig 名/长度一致性）。
+    /// 任何不符 → Err（调用方回退重建）。
+    pub fn load(path: &Path, reference: &Reference) -> GzResult<RefIndex> {
+        let bad = |m: &str| GzError::InvalidFile(format!("索引缓存 {path:?}: {m}"));
+        let mut f = File::open(path).map_err(|e| GzError::Io(std::io::Error::new(e.kind(), format!("索引缓存打开失败: {e}"))))?;
+        let mut hdr = [0u8; 48];
+        f.read_exact(&mut hdr).map_err(|_| bad("文件截断（头部不完整）"))?;
+        if hdr[0..8] != CACHE_MAGIC {
+            return Err(bad("magic 不符（非 grz 索引缓存）"));
+        }
+        let digest = u64::from_le_bytes(hdr[8..16].try_into().unwrap());
+        if digest != reference.digest() {
+            return Err(bad("参考摘要不符（缓存属于另一参考）"));
+        }
+        if u32::from_le_bytes(hdr[16..20].try_into().unwrap()) != CACHE_VERSION {
+            return Err(bad("缓存版本不符"));
+        }
+        if hdr[20] != K as u8 || hdr[21] != W as u8 || hdr[22] != STRIDE as u8 || hdr[23] != MAX_HITS as u8 {
+            return Err(bad("索引参数不符（K/W/STRIDE/MAX_HITS 已变更）"));
+        }
+        let n_entries = u64::from_le_bytes(hdr[24..32].try_into().unwrap());
+        let n_contigs = u64::from_le_bytes(hdr[32..40].try_into().unwrap());
+        let names_len = u64::from_le_bytes(hdr[40..48].try_into().unwrap());
+        if n_contigs != reference.contigs.len() as u64 {
+            return Err(bad("contig 数不符"));
+        }
+        // 防损坏文件触发巨量分配：entries 上限 2^36 条（≈1TB 索引，远超真实规模）
+        if n_entries > (1u64 << 36) || names_len > 16 * 1024 * 1024 {
+            return Err(bad("长度字段异常（疑似损坏）"));
+        }
+        let mut names = vec![0u8; names_len as usize];
+        f.read_exact(&mut names).map_err(|_| bad("names 截断"))?;
+        let pad = (8 - (names_len as usize % 8)) % 8;
+        if pad > 0 {
+            let mut pbuf = [0u8; 8];
+            f.read_exact(&mut pbuf[..pad]).map_err(|_| bad("padding 截断"))?;
+        }
+        // contig 名还原并双保险校验（digest 已匹配，此处防解析错位）
+        let mut contig_names: Vec<String> = names
+            .split(|&b| b == 0)
+            .map(|s| String::from_utf8_lossy(s).into_owned())
+            .collect();
+        if contig_names.last().map(|s| s.is_empty()).unwrap_or(false) {
+            contig_names.pop(); // 末名带 \0 分隔产生的空尾
+        }
+        if contig_names.len() != n_contigs as usize
+            || contig_names.iter().zip(reference.contigs.iter()).any(|(a, (b, _))| a != b)
+        {
+            return Err(bad("contig 名不符"));
+        }
+        // entries：alloc_zeroed（mmap 零页，实例化零成本）+ read_exact 覆写。
+        // 整数 POD 全位模式合法；Vec 持有该分配，drop 时全局 allocator 释放，sound。
+        let n = n_entries as usize;
+        let layout = std::alloc::Layout::array::<Entry>(n).map_err(|_| bad("entries 布局异常"))?;
+        let ptr = unsafe { std::alloc::alloc_zeroed(layout) } as *mut Entry;
+        if ptr.is_null() {
+            return Err(GzError::Io(std::io::Error::new(
+                std::io::ErrorKind::OutOfMemory,
+                format!("索引缓存分配失败: {n} 条"),
+            )));
+        }
+        let mut entries = unsafe { Vec::from_raw_parts(ptr, n, n) };
+        unsafe {
+            let bytes = std::slice::from_raw_parts_mut(
+                entries.as_mut_ptr() as *mut u8,
+                n * std::mem::size_of::<Entry>(),
+            );
+            f.read_exact(bytes).map_err(|_| bad("entries 截断/损坏"))?;
+        }
+        Ok(RefIndex { entries, contig_names, ref_digest: digest })
     }
 
     pub fn len(&self) -> usize {
@@ -543,5 +712,49 @@ mod tests {
         let a1 = al.align(&read, &r);
         let a2 = al.align(&read, &r);
         assert_eq!(a1, a2);
+    }
+
+    #[test]
+    fn index_cache_roundtrip_and_reject() {
+        use std::io::{Read as _, Write as _};
+        let r = synth_ref(&[(20_000, "ctg1", 1234), (12_000, "ctg2", 5678)]);
+        let idx = RefIndex::build(&r).unwrap();
+        assert!(!idx.entries.is_empty());
+
+        let dir = std::env::temp_dir().join(format!("grz_cache_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("idx.bin");
+
+        // 往返：保存 → 加载 → entries/名称/摘要一致，lookup 行为一致
+        idx.save(&p).unwrap();
+        let loaded = RefIndex::load(&p, &r).unwrap();
+        assert_eq!(loaded.len(), idx.len());
+        assert_eq!(loaded.entries, idx.entries);
+        assert_eq!(loaded.ref_digest, r.digest());
+        assert_eq!(loaded.contig_names, r.contigs.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>());
+        for e in idx.entries.iter().step_by(7) {
+            assert_eq!(loaded.lookup(e.key), idx.lookup(e.key));
+        }
+
+        // 截断 → 拒绝
+        let data = std::fs::read(&p).unwrap();
+        let mut trunc = File::create(dir.join("trunc.bin")).unwrap();
+        trunc.write_all(&data[..data.len() / 2]).unwrap();
+        drop(trunc);
+        assert!(RefIndex::load(&dir.join("trunc.bin"), &r).is_err());
+
+        // 另一参考（digest 不符）→ 拒绝
+        let r2 = synth_ref(&[(20_000, "other", 999)]);
+        assert!(RefIndex::load(&p, &r2).is_err());
+
+        // 参数不符（篡改头部 K 字段）→ 拒绝
+        let mut tampered = data.clone();
+        tampered[20] = K as u8 + 1;
+        let mut tf = File::create(dir.join("tampered.bin")).unwrap();
+        tf.write_all(&tampered).unwrap();
+        drop(tf);
+        assert!(RefIndex::load(&dir.join("tampered.bin"), &r).is_err());
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

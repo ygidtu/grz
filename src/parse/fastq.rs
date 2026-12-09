@@ -854,10 +854,16 @@ pub struct FastqWithRef {
 }
 
 impl FastqWithRef {
-    /// 压缩端：构建 minimizer 索引（一次性成本；基因组级参考约分钟级，
-    /// 磁盘缓存列为后续优化）。
+    /// 压缩端：构建（或命中磁盘缓存加载）minimizer 索引。
+    /// 缓存在 `$XDG_CACHE_HOME/grz`（默认 `~/.cache/grz`），按参考摘要+参数+版本
+    /// 键控——同参考二次运行免重建（基因组级 38-50s → 数秒加载）。
     pub fn for_compress(reference: Arc<Reference>) -> GzResult<FastqWithRef> {
-        let index = RefIndex::build(&reference)?;
+        let (index, from_cache) = RefIndex::build_cached(&reference)?;
+        if from_cache {
+            eprintln!("grz: 参考索引缓存命中（{} 条），跳过构建", index.len());
+        } else {
+            eprintln!("grz: 构建参考 minimizer 索引（{} 条），已写缓存供下次复用", index.len());
+        }
         Ok(FastqWithRef {
             reference,
             aligner: Some(Arc::new(Aligner::new(index))),
