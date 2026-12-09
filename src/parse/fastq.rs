@@ -939,7 +939,8 @@ impl FastqWithRef {
 /// 单条记录的 SEQ 参考差分编码（比对失败/质量差 → 字面回退，无损不依赖对齐质量）。
 fn encode_seq_ref(rec: &FastqRecord, aligner: &Aligner, reference: &Reference) -> Vec<u8> {
     match aligner.align(&rec.seq, reference) {
-        Some(a) => {
+        // split（剪接）对齐：split blob 编码尚未落地（P1a stage 2）→ 字面回退
+        Some(a) if a.split.is_none() => {
             let mut out = Vec::with_capacity(8 + a.mismatches.len() * 2);
             out.push(SEQREF_REF);
             varint::write_varint(&mut out, a.contig as u64);
@@ -952,7 +953,7 @@ fn encode_seq_ref(rec: &FastqRecord, aligner: &Aligner, reference: &Reference) -
             }
             out
         }
-        None => {
+        _ => {
             let mut out = Vec::with_capacity(rec.seq.len() + 1);
             out.push(SEQREF_LITERAL);
             out.extend_from_slice(&rec.seq);

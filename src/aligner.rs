@@ -35,6 +35,16 @@ pub const CACHE_VERSION: u32 = 1;
 const CACHE_MAGIC: [u8; 8] = *b"GRZRIDX\x01";
 /// 错配率上限：mm ≤ max(2, n/4) 才接受对齐（v1 只支持替换）
 pub const MM_DENOM: usize = 4;
+/// split（剪接）对齐：每段最短长度。太短的段无法可靠锚定（种子窗口跨度
+/// K+W-1=27），且易与偶然命中混淆——启发式守卫值。
+pub const MIN_SEG: usize = 32;
+/// split（剪接）对齐：最小内含子长度。短于它的"两簇"更可能是噪声/错配
+/// 而非真实剪接（真实内含子一般 ≥ 60bp）——启发式守卫值。
+pub const MIN_INTRON: usize = 50;
+/// split 检测：每 contig 参与配对的候选簇上限（按种子数取前 N，限制配对组合数）
+const MAX_SPLIT_CLUSTERS: usize = 8;
+/// split 检测：l1 候选窗口过宽时的采样上限（超过则只取 lo/mid/hi 三个候选）
+const MAX_SPLIT_WINDOW: usize = 64;
 
 /// 碱基 → 2bit 码（A=0 C=1 G=2 T=3）；非 ACGT（含 N）→ None。
 #[inline]
@@ -390,12 +400,31 @@ impl RefIndex {
 ///
 /// 解码规则（codec 层实现）：exp[i] = rev ? comp(ref[pos + n-1 - i]) : ref[pos + i]，
 /// 再按 mismatches 逐位替换；n = read 长度（由 codec 的 SEQ_LEN 段给出）。
+///
+/// `split`：split（剪接）对齐描述 = (第二段起始的 read 偏移 l1, 内含子长度)。
+/// 语义（v1 仅正链、单内含子）：read[0..l1) ↔ ref[pos..pos+l1)，
+/// read[l1..n) ↔ ref[pos+intron+l1 .. pos+intron+n)；mismatches 语义不变
+/// （对整条 read 逐位）。单段对齐为 None。
+/// **注意**：codec 层的 split blob 编码落地前，split 结果一律回退字面存储
+/// （无损性由构造保证，split 只影响比率）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Alignment {
     pub contig: u32,
     pub pos: u64,
     pub rev: bool,
     pub mismatches: Vec<(u32, u8)>,
+    pub split: Option<(u32, u64)>,
+}
+
+/// split 检测中的一个锚点簇：同 (contig, s, rev) 的种子分组 + 种子偏移统计。
+/// `max_koff`/`min_koff` 用于收缩 split 点 l1 的可行窗口（见 [`Aligner::try_split`]）。
+struct Cluster {
+    contig: u32,
+    s: i64,
+    rev: bool,
+    count: usize,
+    max_koff: usize,
+    min_koff: usize,
 }
 
 /// 比对器：持有索引；`align` 对单条 read 做 seed & extend。
@@ -475,12 +504,12 @@ impl Aligner {
         }
 
         // 2) 聚类：按 (contig, s, rev) 分组计种子数（取向纯净）；
-        //    最优簇 = 种子数最多，平手取 (contig, s, rev) 最小——确定性平手规则
+        //    记录每簇种子偏移的 min/max（split 检测收缩 l1 可行窗口用）
         cands.sort_unstable();
-        let mut best: Option<(usize, u32, i64, bool)> = None; // (count, contig, s, rev)
+        let mut clusters: Vec<Cluster> = Vec::new();
         let mut i = 0usize;
         while i < cands.len() {
-            let (ci, s, rev, _) = cands[i];
+            let (ci, s, rev, koff) = cands[i];
             let mut j = i + 1;
             while j < cands.len()
                 && cands[j].0 == ci
@@ -489,25 +518,63 @@ impl Aligner {
             {
                 j += 1;
             }
-            let count = j - i;
+            let group = &cands[i..j];
+            clusters.push(Cluster {
+                contig: ci,
+                s,
+                rev,
+                count: j - i,
+                max_koff: group.iter().map(|c| c.3).max().unwrap_or(koff),
+                min_koff: group.iter().map(|c| c.3).min().unwrap_or(koff),
+            });
+            i = j;
+        }
+        // 最优簇 = 种子数最多，平手取 (contig, s, rev) 最小——确定性平手规则
+        let mut best: Option<&Cluster> = None;
+        for c in &clusters {
             let better = match best {
                 None => true,
-                Some((bc, bci, bs, brev)) => {
-                    count > bc || (count == bc && (ci, s, rev) < (bci, bs, brev))
+                Some(b) => {
+                    c.count > b.count
+                        || (c.count == b.count && (c.contig, c.s, c.rev) < (b.contig, b.s, b.rev))
                 }
             };
             if better {
-                best = Some((count, ci, s, rev));
+                best = Some(c);
             }
-            i = j;
         }
-        let (_count, ci, s, rev) = best?;
+        let b = best?;
 
-        // 3) 扩展：全读长错配（v1 只支持替换；N/越界一律计错配）
-        let (_, seq) = &reference.contigs[ci as usize];
+        // 3) 单段扩展：全读长错配（v1 只支持替换；N/越界一律计错配）。
+        //    成功 → 返回（此路径与 split 改动前逐位一致）。
+        let (_, seq) = &reference.contigs[b.contig as usize];
+        if let Some(mm) = Self::extend_single(read, seq, b.s, b.rev, mm_limit(read.len())) {
+            return Some(Alignment {
+                contig: b.contig,
+                pos: b.s as u64,
+                rev: b.rev,
+                mismatches: mm,
+                split: None,
+            });
+        }
+
+        // 4) 单段失败 → 尝试 split（剪接读）：同 contig 正链双簇、单内含子。
+        //    找不到合法 split → None（codec 层回退字面）。
+        self.try_split(read, reference, &clusters, mm_limit(n))
+    }
+
+    /// 单段扩展：read 全读长 vs ref[s..s+n)（rev 取向按补码比较）。
+    /// 错配超限返回 None（交给 codec 层回退字面）。
+    fn extend_single(
+        read: &[u8],
+        seq: &[u8],
+        s: i64,
+        rev: bool,
+        mm_limit: usize,
+    ) -> Option<Vec<(u32, u8)>> {
+        let n = read.len();
         let s = s as usize;
         let mut mismatches: Vec<(u32, u8)> = Vec::new();
-        let mm_limit = (n / MM_DENOM).max(2);
         for i in 0..n {
             let rb = seq[if rev { s + n - 1 - i } else { s + i }];
             let same = match base2(read[i]) {
@@ -532,14 +599,147 @@ impl Aligner {
                 }
             }
         }
+        Some(mismatches)
+    }
 
+    /// split（剪接）检测：在锚点簇中找同 contig、正链、间隔 ≥ [`MIN_INTRON`]
+    /// 的簇对 (sA, sB)，按剪接模型扩展全读长：
+    /// read[0..l1) ↔ ref[sA..)，read[l1..n) ↔ ref[sA+intron..)，intron = sB - sA。
+    ///
+    /// l1 可行窗口由种子偏移收缩：段 1 种子满足 koff + K ≤ l1（k-mer 完整落在
+    /// 段内），段 2 种子满足 koff ≥ l1 → l1 ∈ [max_koff(A) + K, min_koff(B)]。
+    /// 真实 l1 必在窗口内（两侧各有完美种子时）；窗口 ≤ [`MAX_SPLIT_WINDOW`]
+    /// 时逐点枚举（保证精确切点），过宽则只取 lo/mid/hi（确定性采样）。
+    /// 多候选都通过错配门槛时取错配最少者，平手取小 l1。
+    fn try_split(
+        &self,
+        read: &[u8],
+        reference: &Reference,
+        clusters: &[Cluster],
+        mm_limit: usize,
+    ) -> Option<Alignment> {
+        // 候选：仅正链簇；按 (contig 升序, 种子数降序, s 升序) 排——确定性。
+        // 同 contig 内因 s 升序，配对时前者 s 恒小于后者。
+        let mut cand: Vec<&Cluster> = clusters.iter().filter(|c| !c.rev).collect();
+        cand.sort_unstable_by_key(|c| (c.contig, std::cmp::Reverse(c.count), c.s));
+
+        // 每 contig 截前 MAX_SPLIT_CLUSTERS 个（限制配对组合数）
+        let mut per_contig: u32 = u32::MAX;
+        let mut kept = 0usize;
+        let mut selected: Vec<&Cluster> = Vec::new();
+        for c in cand {
+            if c.contig != per_contig {
+                per_contig = c.contig;
+                kept = 0;
+            }
+            if kept < MAX_SPLIT_CLUSTERS {
+                kept += 1;
+                selected.push(c);
+            }
+        }
+
+        // best = (mm 数, l1, contig, sA, intron, mm 列表)
+        type Best = (usize, u32, u32, i64, u64, Vec<(u32, u8)>);
+        let mut best: Option<Best> = None;
+        let consider = |l1: usize,
+                        a: &&Cluster,
+                        intron: u64,
+                        best: &mut Option<Best>| {
+            if l1 < MIN_SEG || read.len() - l1 < MIN_SEG {
+                return;
+            }
+            let al = match Self::extend_split(
+                read,
+                &reference.contigs[a.contig as usize].1,
+                a.s,
+                intron,
+                l1,
+                mm_limit,
+            ) {
+                Some(al) => al,
+                None => return,
+            };
+            let better = match best {
+                None => true,
+                Some((bm, bl, _, _, _, _)) => al.len() < *bm || (al.len() == *bm && l1 < *bl as usize),
+            };
+            if better {
+                *best = Some((al.len(), l1 as u32, a.contig, a.s, intron, al));
+            }
+        };
+
+        for (x, a) in selected.iter().enumerate() {
+            for b in &selected[x + 1..] {
+                if a.contig != b.contig {
+                    continue;
+                }
+                let intron = b.s - a.s;
+                if intron < MIN_INTRON as i64 {
+                    continue;
+                }
+                // l1 可行窗口：[段1最后种子的 k-mer 末端, 段2最早种子的起点]
+                let lo = a.max_koff + K;
+                let hi = b.min_koff;
+                if lo > hi {
+                    continue; // 种子证据不自洽（窗口为空）
+                }
+                let intron = intron as u64;
+                if hi - lo <= MAX_SPLIT_WINDOW {
+                    for l1 in lo..=hi {
+                        consider(l1, a, intron, &mut best);
+                    }
+                } else {
+                    let mid = lo + (hi - lo) / 2;
+                    for &l1 in &[lo, mid, hi] {
+                        consider(l1, a, intron, &mut best);
+                    }
+                }
+            }
+        }
+
+        let (_mmn, l1, contig, seg1_s, intron, mm) = best?;
         Some(Alignment {
-            contig: ci,
-            pos: s as u64,
-            rev,
-            mismatches,
+            contig,
+            pos: seg1_s as u64,
+            rev: false,
+            mismatches: mm,
+            split: Some((l1, intron)),
         })
     }
+
+    /// split 模型扩展：read[0..l1) ↔ ref[sA..)，read[l1..n) ↔ ref[sA+intron..)。
+    /// 仅正链。错配超限返回 None。越界不可能：候选枚举时已按 s+n ≤ clen 过滤。
+    fn extend_split(
+        read: &[u8],
+        seq: &[u8],
+        seg1_s: i64,
+        intron: u64,
+        l1: usize,
+        mm_limit: usize,
+    ) -> Option<Vec<(u32, u8)>> {
+        let seg1_s = seg1_s as usize;
+        let intron = intron as usize;
+        let mut mismatches: Vec<(u32, u8)> = Vec::new();
+        for (i, &rb_read) in read.iter().enumerate() {
+            let rpos = if i < l1 { seg1_s + i } else { seg1_s + intron + i };
+            let same = match base2(rb_read) {
+                Some(c) => base2(seq[rpos]).is_some_and(|e| c == e),
+                None => false,
+            };
+            if !same {
+                mismatches.push((i as u32, rb_read));
+                if mismatches.len() > mm_limit {
+                    return None;
+                }
+            }
+        }
+        Some(mismatches)
+    }
+}
+
+/// 错配门槛：mm ≤ max(2, n/4)（[`MM_DENOM`]）
+fn mm_limit(n: usize) -> usize {
+    (n / MM_DENOM).max(2)
 }
 
 #[cfg(test)]
@@ -655,6 +855,7 @@ mod tests {
         assert_eq!(a.pos, 5000);
         assert!(!a.rev);
         assert!(a.mismatches.is_empty());
+        assert!(a.split.is_none());
 
         // 带 2 个 SNP
         let mut read2 = read.clone();
@@ -712,6 +913,67 @@ mod tests {
         let a1 = al.align(&read, &r);
         let a2 = al.align(&read, &r);
         assert_eq!(a1, a2);
+    }
+
+    /// 按 Alignment 模型重建 read（参考期望碱基 + 错配覆写），必须逐位一致——
+    /// 无损性的构造性保证，split/单段通用。
+    fn assert_reconstructs(read: &[u8], a: &Alignment, r: &Reference) {
+        let seq = &r.contigs[a.contig as usize].1;
+        let mm: std::collections::HashMap<u32, u8> = a.mismatches.iter().copied().collect();
+        let (l1, intron) = a.split.unwrap_or((u32::MAX, 0));
+        for (i, &rb) in read.iter().enumerate() {
+            let expect = if (i as u32) < l1 {
+                seq[a.pos as usize + i]
+            } else {
+                seq[a.pos as usize + intron as usize + i]
+            };
+            let final_b = *mm.get(&(i as u32)).unwrap_or(&expect);
+            assert_eq!(rb, final_b, "重建失败于 read 偏移 {i}");
+        }
+    }
+
+    #[test]
+    fn align_split_spliced_read() {
+        let r = synth_ref(&[(20_000, "ctg1", 1234)]);
+        let al = Aligner::new(RefIndex::build(&r).unwrap());
+        let seq = &r.contigs[0].1;
+        // 合成剪接读：read = ref[5000..5070] + ref[8070..8130]（内含子 3000bp）
+        let (seg1_s, l1, intron) = (5000usize, 70usize, 3000usize);
+        let mut read: Vec<u8> = seq[seg1_s..seg1_s + l1].to_vec();
+        read.extend_from_slice(&seq[seg1_s + l1 + intron..seg1_s + l1 + intron + 60]);
+
+        let a = al
+            .align(&read, &r)
+            .expect("合成剪接读应给出 split 对齐");
+        assert_eq!(a.contig, 0);
+        assert!(!a.rev, "v1 仅正链 split");
+        let (off, intr) = a.split.expect("split 字段应置位");
+        assert_eq!(intr as usize, intron, "内含子长度应精确");
+        // 切点在真实值附近（边界碱基偶然一致时窗口内有歧义，容差 ±12）
+        assert!(
+            (off as i64 - l1 as i64).abs() <= 12,
+            "切点 {off} 偏离真实 {l1}"
+        );
+        // 错配极少（理想 = 0，边界歧义时 ≤ 数个）
+        assert!(a.mismatches.len() <= 4, "错配 {} 个", a.mismatches.len());
+        // 核心不变量：按对齐模型（含错配覆写）重建 read 逐位一致
+        assert_reconstructs(&read, &a, &r);
+        // 确定性
+        assert_eq!(a, al.align(&read, &r).unwrap());
+    }
+
+    #[test]
+    fn align_split_rejects_short_intron() {
+        let r = synth_ref(&[(20_000, "ctg1", 4321)]);
+        let al = Aligner::new(RefIndex::build(&r).unwrap());
+        let seq = &r.contigs[0].1;
+        // 两段间隔 30bp < MIN_INTRON(50)：不是合法剪接 → 单段失败后应整体拒绝
+        let mut read: Vec<u8> = seq[5000..5070].to_vec();
+        read.extend_from_slice(&seq[5100..5160]);
+        assert!(
+            al.align(&read, &r).is_none(),
+            "短间隔双段不应产出对齐"
+        );
     }
 
     #[test]
