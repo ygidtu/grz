@@ -74,11 +74,11 @@ cargo zigbuild --release --target x86_64-unknown-linux-musl
 ```bash
 grz compress <in> [-o out] [-f] [--format fastq|sam|bam|vcf]
               [--vblock-mb F] [--compressor auto|stored|flate|brotli|lz4|zstd]
-              [--level N] [--threads T] [--no-checksum] [--reference ref.fa] [--embed-reference]
+              [--level N] [--threads T] [--no-checksum] [-r ref.fa | -R ref.fa]
 grz compress --paired <R1> <R2> [-o out.grz]   # paired-end FASTQ 打包为单个 .grz
-grz decompress <in.grz> [-o out] [-f] [--keep-name] [--reference ref.fa]
+grz decompress <in.grz> [-o out] [-f] [--keep-name] [-r ref.fa]
               [-p|--plain-text] [--threads T] [--level L]   # 默认输出 gzip；-p 纯文本；并行解压
-grz verify <in.grz> [--reference ref.fa]
+grz verify <in.grz> [-r ref.fa]
 grz info <in.grz>
 ```
 
@@ -128,19 +128,19 @@ grz decompress sample.bam.grz -o sample.bam    # BAM 恒为 BGZF .bam（-p 无�
 grz info sample.vcf.grz                        # 元数据 + 首个 VBlock 的 Section 分解
 
 # 参考差分（ART）+ gpos：比对到参考的 BAM 只存与参考的错配，进一步压缩
-grz compress sample.bam --reference ref.fa -o sample.art.grz
-grz decompress sample.art.grz --reference ref.fa -o sample.bam   # 需同一参考（摘要校验）
-grz verify sample.art.grz --reference ref.fa
+grz compress sample.bam -r ref.fa -o sample.art.grz
+grz decompress sample.art.grz -r ref.fa -o sample.bam   # 需同一参考（摘要校验）
+grz verify sample.art.grz -r ref.fa
 ```
 
 ### 参考差分编码（ART / FASTQ-REF）与 gpos
 - **gpos**：BAM 的 `POS/REFID/NEXT_POS` 列用 zigzag-varint 前向差分（相邻坐标差很小），显著压缩。
-- **ART（BAM/SAM）**：提供 `--reference ref.fa` 时，**BAM/SAM** 的 `SEQ` 只存“与参考的错配 + 插入/软剪碱基”，解压时用参考重建。参考以 `xxh3` 摘要绑定到容器（**默认不内嵌参考本体**，避免容器膨胀），用错/缺参考会报错（退出码 2）。实测（读段取自参考的 20k×100bp）：BAM 3.01x → **3.28x**；SAM 6.69x → **38.6x**（SEQ 段压缩后 −99.7%），且原始字节级还原。
-- **FASTQ 参考比对存位置（`FastqWithRef`）**：同一 `--reference` 对 FASTQ 生效——内置 minimizer 比对器（K=20/W=8/步长4，排序数组索引 + 重复过滤；mm10 索引 38s/8.2GB）把 reads 对齐到参考，对齐成功的读 `SEQ` 段只存"位置 + 错配列表"，未对齐/含 indel/剪接的读记录级回退字面存储（flag 自描述，无损不依赖对齐质量）。解压同样需 `--reference`（或 `--embed-reference`）。实测（单端，md5 对账通过）：
+- **ART（BAM/SAM）**：提供 `-r ref.fa`（外部参考）时，**BAM/SAM** 的 `SEQ` 只存“与参考的错配 + 插入/软剪碱基”，解压时用参考重建。参考以 `xxh3` 摘要绑定到容器（**默认不内嵌参考本体**，避免容器膨胀），用错/缺参考会报错（退出码 2）。实测（读段取自参考的 20k×100bp）：BAM 3.01x → **3.28x**；SAM 6.69x → **38.6x**（SEQ 段压缩后 −99.7%），且原始字节级还原。
+- **FASTQ 参考比对存位置（`FastqWithRef`）**：同一 `-r` 对 FASTQ 生效——内置 minimizer 比对器（K=20/W=8/步长4，排序数组索引 + 重复过滤；mm10 索引 38s/8.2GB）把 reads 对齐到参考，对齐成功的读 `SEQ` 段只存"位置 + 错配列表"，未对齐/含 indel/剪接的读记录级回退字面存储（flag 自描述，无损不依赖对齐质量）。解压同样需 `-r`（或压缩时 `-R` 内嵌）。实测（单端，md5 对账通过）：
   - mouse RNA-seq × mm10：**8.47 → 5.37 MB（−36.6%）**，SEQ 段 payload −50%（比对率 80.3%，剪接读 v1 不支持、以高错配字面/差分兜底）；
   - 人 ATAC × GRCh38.p14：2.18 → 1.79 MB（−17.6%）；
   - 人 WGS × GRCh38.p14：5.76 → 5.39 MB（−6.4%，WGS 读间冗余本就被 LZMA 吃透，参考增量小）。
-- **内嵌参考（`--embed-reference`）**：`grz compress x.bam --reference ref.fa --embed-reference` 会把参考 FASTA（zstd 压缩）打包进 `.grz`，之后 `grz decompress x.bam.grz` **无需再指定 `--reference`**（自包含，便于分发）。代价是容器增大（约参考的 zstd 体积）；默认不内嵌以节省空间。
+- **内嵌参考（`-R`）**：`grz compress x.bam -R ref.fa` 会把参考 FASTA（zstd 压缩）打包进 `.grz`，之后 `grz decompress x.bam.grz` **无需再指定 `-r`**（自包含，便于分发；逻辑同 genozip 的 `-E`、大小写区分外部/内嵌）。代价是容器增大（约参考的 zstd 体积，实测 20MB 参考 → +6.07MB；人类基因组 3.2GB → 约 +800MB–1GB）；默认 `-r` 不内嵌以节省空间。`-r` 与 `-R` 互斥。
 
 ### md5 分发清单（`.grz.md5`）
 - **压缩时默认生成** `<输出>.md5`（`--no-md5` 关闭），标准 GNU md5sum 格式（text 模式，`md5sum -c` 直接可用）：
@@ -240,7 +240,7 @@ let back = pbwt::decode_pbwt(&enc);                // 还原矩阵
 | 工具 | 档位 | 体积 | vs 原 BAM | 压缩耗时 | 峰值内存 |
 |------|------|-----:|----------:|---------:|---------:|
 | samtools 1.25 | `view -C`（默认 CRAM） | 13.87 GB | 1.64x | 6:48（16 线程） | 1.0 GB |
-| **grz** | auto + `--reference`（ART 差分 + 64MB 自适应 VBlock） | **10.85 GB** | **2.09x** | 7:01（32 线程） | 30 GB |
+| **grz** | auto + `-r`（ART 差分 + 64MB 自适应 VBlock） | **10.85 GB** | **2.09x** | 7:01（32 线程） | 30 GB |
 
 **grz 比 CRAM 小 21.8%**，解压经内容 md5 自动对账（逐字节无损）。代价：压缩慢 ~60×、内存高 ~30×（CRAM 是流式轻量管线；grz 做全候选压缩评估 + 12 亿条记录的 ART 差分）。速度敏感场景 CRAM 仍是合理选择；归档/分发场景 grz 比率显著更优。
 注：该次运行使用当时的 64MB 自适应上限；现默认上限已降为 16MB（峰值内存 30GB → ~9GB，比率约 −1.5%），显式 `--vblock-mb 64` 可复现该档。

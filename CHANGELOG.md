@@ -1,5 +1,8 @@
 ## [Unreleased]
 
+### Changed
+- **参考参数重设计（genozip 式大小写语义）**：`-r/--reference` = 外部参考（解压需同一参考；等价 genozip `-e`），`-R/--embed-ref <PATH>` = 参考 zstd 打包进 .grz（解压免参考、自包含分发；等价 genozip `-E`），二者互斥（clap conflicts）。删除 `--embed-reference` 长参数——0.2.0 昨日才引入、无存量依赖，不保留兼容别名。decompress/verify 的 `--reference` 同步获得 `-r` 短选项；NeedsReference 错误消息改为格式无关并提示 `-R`。
+
 ### Added
 - **FASTQ 参考比对存位置（`FastqWithRef`，`--reference` 对 FASTQ 生效）**：内置 minimizer 比对器（`src/aligner.rs`：K=20/W=8/步长4 规范 k-mer，排序数组索引 + 重复过滤；mm10 索引构建 38s/8.2GB），对齐成功的读 SEQ 段只存"参考位置 + 错配列表"，未对齐/含 indel/剪接的读记录级回退字面存储（flag 自描述；无损不依赖对齐质量，错配率阈值 max(2, n/4) 兜底）。参考以 xxh3 摘要绑定容器（复用 BAM ART 机制），解压需 `--reference` 或 `--embed-reference`。实测（md5 对账通过）：mouse RNA-seq × mm10 **8.47 → 5.37MB（−36.6%）**、比对率 80.3%；人 WGS × GRCh38.p14 5.76 → 5.39MB（−6.4%）。`--paired` + `--reference` 暂显式报错（此前静默忽略）。
 - **VBlock 默认自适应**：`--vblock-mb 0`（新默认）= 输入磁盘大小/128，钳制 [4, 16]MB——大 VBlock 给 LZMA/bzip2 更长上下文（BAM 实测 4→16MB 比率 −3.7%），/128 保证并行度，4MB 下限保持小文件行为不变（零回归）。上限取 16MB 而非 64MB 是内存考量：BAM 全文件实测 64MB 上限时峰值 30GB，16MB 约省 3/4 而比率只让 ~1.5%；极限比率+内存充裕可显式 `--vblock-mb 64`。

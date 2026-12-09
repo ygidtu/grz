@@ -943,7 +943,7 @@ fn select_codec(
 ) -> GzResult<Box<dyn FormatCodec>> {
     if ref_present {
         let r = reference
-            .ok_or_else(|| GzError::NeedsReference("ART 差分编码需要参考基因组".into()))?;
+            .ok_or_else(|| GzError::NeedsReference("参考差分编码需要参考基因组（-r）".into()))?;
         match id {
             FORMAT_BAM => Ok(Box::new(crate::parse::bam::BamWithRef::new(r))),
             FORMAT_SAM => Ok(Box::new(crate::parse::sam::SamWithRef::new(r))),
@@ -1106,7 +1106,9 @@ pub fn decompress_parallel<R: Read, W: Write>(
     } else {
         if ref_present {
             let r = reference.as_ref().ok_or_else(|| {
-                GzError::NeedsReference("该文件使用 ART 参考差分，解压需 --reference".into())
+                GzError::NeedsReference(
+                    "该文件使用参考差分编码，解压需 -r/--reference（或压缩时用 -R 内嵌打包）".into(),
+                )
             })?;
             if r.digest() != ref_digest {
                 return Err(GzError::Integrity { expected: ref_digest, actual: r.digest() });

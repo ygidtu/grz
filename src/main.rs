@@ -72,12 +72,14 @@ struct CompressArgs {
     /// 不生成 .grz.md5 分发清单（默认生成：记录 .grz 与内容物的 md5）
     #[arg(long)]
     no_md5: bool,
-    /// 参考基因组 FASTA（BAM/SAM 启用 ART 差分编码；FASTQ 启用参考比对存位置）
-    #[arg(long)]
+    /// 参考基因组 FASTA（**外部参考**：BAM/SAM 启用 ART 差分、FASTQ 启用参考比对存位置；
+    /// 解压/校验时需提供同一参考，或用 -R 内嵌）。等价 genozip 的 -e。
+    #[arg(short = 'r', long = "reference")]
     reference: Option<PathBuf>,
-    /// 把参考（zstd 压缩后的 FASTA）内嵌进 .grz；解压时无需再指定 --reference（需配合 --reference）
-    #[arg(long, requires = "reference")]
-    embed_reference: bool,
+    /// 参考基因组 FASTA（**内嵌打包**：参考 zstd 压缩后随 .grz 存储，解压无需参考，
+    /// 便于分发；容器增大约参考的 zstd 体积）。等价 genozip 的 -E。
+    #[arg(short = 'R', long = "embed-ref", conflicts_with = "reference")]
+    embed_ref: Option<PathBuf>,
     /// 快速压缩：首块探测各字段最优压缩器、后续块单路编码（省 5 路试探）。
     /// 比率约 +0.5–2%，压缩更快；适合吞吐优先、可接受轻微体积损失的场景。
     #[arg(long)]
@@ -94,8 +96,8 @@ struct DecompressArgs {
     /// 使用容器内记录的原始文件名作为默认输出名
     #[arg(long)]
     keep_name: bool,
-    /// 参考基因组 FASTA（解压 ART 差分编码的 BAM 时必需）
-    #[arg(long)]
+    /// 参考基因组 FASTA（解压 ART 差分 BAM / 参考差分 FASTQ 时必需；内嵌容器则无需）
+    #[arg(short = 'r', long = "reference")]
     reference: Option<PathBuf>,
     /// 输出为未压缩纯文本；默认输出 gzip 压缩（BAM 始终为 BGZF，此参数对其无效）
     #[arg(short = 'p', long = "plain-text")]
@@ -111,8 +113,8 @@ struct DecompressArgs {
 #[derive(clap::Args)]
 struct VerifyArgs {
     input: PathBuf,
-    /// 参考基因组 FASTA（校验参考差分编码的 BAM/FASTQ 时必需）
-    #[arg(long)]
+    /// 参考基因组 FASTA（校验参考差分编码的 BAM/FASTQ 时必需；内嵌容器则无需）
+    #[arg(short = 'r', long = "reference")]
     reference: Option<PathBuf>,
 }
 
@@ -477,8 +479,12 @@ fn cmd_compress(a: &CompressArgs, quiet: bool, show_progress: bool) -> anyhow::R
     if a.paired {
         return cmd_compress_paired(a, quiet, show_progress).map_err(anyhow::Error::from);
     }
-    let reference = a
-        .reference
+    // -R（内嵌打包）优先于 -r（外部参考）
+    let (ref_path, embed) = match &a.embed_ref {
+        Some(p) => (Some(p.clone()), true),
+        None => (a.reference.clone(), false),
+    };
+    let reference = ref_path
         .as_ref()
         .map(|p| load_reference(p).map(Arc::new))
         .transpose()
@@ -503,7 +509,7 @@ fn cmd_compress(a: &CompressArgs, quiet: bool, show_progress: bool) -> anyhow::R
         threads: a.threads,
         checksum: !a.no_checksum,
         reference: reference.clone(),
-        embed_reference: a.embed_reference,
+        embed_reference: embed,
         fast: a.fast,
     };
 
@@ -905,9 +911,9 @@ fn paired_base_name(n1: &str) -> String {
 }
 
 fn cmd_compress_paired(a: &CompressArgs, quiet: bool, show_progress: bool) -> Result<(), GzError> {
-    if a.reference.is_some() {
+    if a.reference.is_some() || a.embed_ref.is_some() {
         return Err(GzError::UnsupportedFormat(
-            "--paired 暂不支持 --reference（单文件模式已支持 FASTQ 参考差分）".into(),
+            "--paired 暂不支持参考参数（-r/-R；单文件模式已支持 FASTQ 参考差分）".into(),
         ));
     }
     let r2 = a
