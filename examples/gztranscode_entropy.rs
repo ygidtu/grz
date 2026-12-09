@@ -7,6 +7,7 @@
 //! 若 H2 ≈ H0 → 历史无预测力 → genozip 优势是结构性的，搁置有据。
 //!
 //! 用法：cargo run --release --example gztranscode_entropy -- <file.gz>
+#![allow(dead_code, unused_imports, unused_variables, unused_mut, clippy::unnecessary_cast, clippy::needless_range_loop, clippy::for_kv_map)]
 
 // 解析层（与 probe 相同，从 gztranscode_probe 提取）
 include!("inc/gztranscode_parse_inc.rs");

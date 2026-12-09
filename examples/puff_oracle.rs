@@ -1,3 +1,4 @@
+#![allow(non_snake_case, clippy::needless_range_loop, dead_code)]
 //! puff.c（zlib 官方 inflate 教程参考实现）的忠实直译——oracle 对照用。
 //! 用法：cargo run --release --example puff_oracle -- <file.deflate|file.gz> [原文文件]
 //! 重建明文写入 /tmp/opencode/md5test/puff_out.bin，给了原文则直接比对。

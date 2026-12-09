@@ -1,4 +1,4 @@
-#![allow(dead_code, unused_imports)]
+#![allow(dead_code, unused_imports, unused_variables, clippy::unnecessary_cast, clippy::manual_div_ceil)]
 //! G2 立项 PoC：deflate 转码可行性探测。
 //!
 //! 验证三件事：

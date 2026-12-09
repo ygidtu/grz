@@ -7,6 +7,7 @@
 //!
 //! 用法：cargo run --release --example gztranscode_probe -- <file.gz>
 
+#![allow(dead_code, unused_imports, unused_variables, unused_mut, clippy::unnecessary_cast, clippy::needless_range_loop)]
 use std::io::Read;
 
 // ---------------- 位读取器（deflate：LSB-first） ----------------
