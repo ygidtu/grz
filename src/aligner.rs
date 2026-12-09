@@ -35,12 +35,14 @@ pub const CACHE_VERSION: u32 = 1;
 const CACHE_MAGIC: [u8; 8] = *b"GRZRIDX\x01";
 /// 错配率上限：mm ≤ max(2, n/4) 才接受对齐（v1 只支持替换）
 pub const MM_DENOM: usize = 4;
-/// split（剪接）对齐：每段最短长度。太短的段无法可靠锚定（种子窗口跨度
+/// split（gap）对齐：每段最短长度。太短的段无法可靠锚定（种子窗口跨度
 /// K+W-1=27），且易与偶然命中混淆——启发式守卫值。
 pub const MIN_SEG: usize = 32;
-/// split（剪接）对齐：最小内含子长度。短于它的"两簇"更可能是噪声/错配
-/// 而非真实剪接（真实内含子一般 ≥ 60bp）——启发式守卫值。
-pub const MIN_INTRON: usize = 50;
+/// split（gap）对齐：最小 gap 长度。v1.1 起覆盖小 gap（缺失/deletion）：
+/// 1bp 起——gap 对齐是 split 的同构特例（read 跳过参考 gap  bases），
+/// blob 格式不变（intron 字段语义 = 跳过的参考碱基数，含缺失）。
+/// 误检代价有界：codec 无损不依赖对齐质量，误检只损比率。
+pub const MIN_GAP: usize = 1;
 /// split 检测：每 contig 参与配对的候选簇上限（按种子数取前 N，限制配对组合数）
 const MAX_SPLIT_CLUSTERS: usize = 8;
 /// split 检测：l1 候选窗口过宽时的采样上限（超过则只取 lo/mid/hi 三个候选）
@@ -602,7 +604,7 @@ impl Aligner {
         Some(mismatches)
     }
 
-    /// split（剪接）检测：在锚点簇中找同 contig、正链、间隔 ≥ [`MIN_INTRON`]
+    /// split（gap）检测：在锚点簇中找同 contig、正链、间隔 ≥ [`MIN_GAP`]
     /// 的簇对 (sA, sB)，按剪接模型扩展全读长：
     /// read[0..l1) ↔ ref[sA..)，read[l1..n) ↔ ref[sA+intron..)，intron = sB - sA。
     ///
@@ -674,12 +676,16 @@ impl Aligner {
                     continue;
                 }
                 let intron = b.s - a.s;
-                if intron < MIN_INTRON as i64 {
+                if intron < MIN_GAP as i64 {
                     continue;
                 }
-                // l1 可行窗口：[段1最后种子的 k-mer 末端, 段2最早种子的起点]
-                let lo = a.max_koff + K;
-                let hi = b.min_koff;
+                // l1 可行窗口：[段1最后种子的 k-mer 末端, 段2最早种子的起点]，
+                // 再向两侧各放宽 K/2 容差——跨切点的种子 k-mer 偶合命中（重叠
+                // ≤K-1 个碱基的随机一致）会把 max_koff/min_koff 推过界；放宽后
+                // 真实 l1 仍在窗口内，多余候选由"错配最少"规则自动淘汰。
+                let tol = (K / 2) as i64;
+                let lo = ((a.max_koff as i64 + K as i64) - tol).max(0) as usize;
+                let hi = (b.min_koff as i64 + tol).max(0) as usize;
                 if lo > hi {
                     continue; // 种子证据不自洽（窗口为空）
                 }
@@ -963,17 +969,46 @@ mod tests {
     }
 
     #[test]
-    fn align_split_rejects_short_intron() {
+    fn align_split_detects_small_gap_deletion() {
         let r = synth_ref(&[(20_000, "ctg1", 4321)]);
         let al = Aligner::new(RefIndex::build(&r).unwrap());
         let seq = &r.contigs[0].1;
-        // 两段间隔 30bp < MIN_INTRON(50)：不是合法剪接 → 单段失败后应整体拒绝
+        // 30bp 缺失读：read = ref[5000..5070] + ref[5100..5160]（跳过 ref[5070..5100)）
+        // v1.1 起 gap 守卫放宽到 1bp——应检出为 gap 对齐且重建无损
         let mut read: Vec<u8> = seq[5000..5070].to_vec();
         read.extend_from_slice(&seq[5100..5160]);
-        assert!(
-            al.align(&read, &r).is_none(),
-            "短间隔双段不应产出对齐"
-        );
+        let a = al.align(&read, &r).expect("30bp 缺失读应检出 gap 对齐");
+        let (off, intron) = a.split.expect("split 字段应置位");
+        assert_eq!(intron, 30, "gap 长度应精确为 30");
+        assert!((off as i64 - 70).abs() <= 12, "切点 {off} 应贴近 70");
+        assert!(a.mismatches.len() <= 4);
+        assert_reconstructs(&read, &a, &r);
+    }
+
+    #[test]
+    fn align_split_detects_1bp_deletion() {
+        let r = synth_ref(&[(20_000, "ctg1", 777)]);
+        let al = Aligner::new(RefIndex::build(&r).unwrap());
+        let seq = &r.contigs[0].1;
+        // 1bp 缺失：read = ref[5000..5060] + ref[5061..5121]
+        let mut read: Vec<u8> = seq[5000..5060].to_vec();
+        read.extend_from_slice(&seq[5061..5121]);
+        let a = al.align(&read, &r).expect("1bp 缺失读应检出");
+        let (_off, intron) = a.split.expect("split 字段应置位");
+        assert_eq!(intron, 1, "gap 长度应精确为 1");
+        assert_reconstructs(&read, &a, &r);
+    }
+
+    #[test]
+    fn align_split_rejects_unalignable_two_part() {
+        let r = synth_ref(&[(20_000, "ctg1", 4321)]);
+        let al = Aligner::new(RefIndex::build(&r).unwrap());
+        let seq = &r.contigs[0].1;
+        // 垃圾读（无种子命中）→ None（gap 放宽不产生幻影对齐）
+        let mut rng = Rng(11);
+        let mut junk: Vec<u8> = (0..60).map(|_| rng.base()).collect();
+        junk.extend_from_slice(&seq[9000..9060]);
+        assert!(al.align(&junk, &r).is_none(), "无锚点的两段垃圾读应拒绝");
     }
 
     #[test]
