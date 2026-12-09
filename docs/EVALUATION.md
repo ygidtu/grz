@@ -283,14 +283,14 @@ digest 口径注明 "excluding-header"。GTZ：`--verify/--no-verify` 选项存�
 | genozip `--bgzf=exact` | 仍非字节同一（plain gzip 的 is_exactable=false） | 变 ✗ | 一致 ✓ |
 | genozip BGZF 输入 + `--bgzf=exact` | 本次**未复现**（1,702,486 ≠ 1,690,743；疑 discovery 失败，根因未确诊） | 变 ✗ | — |
 | grz 列式（默认） | 重打包 `*.gz` | 变 ✗ | 一致 ✓ |
-| **grz `--gz-identity`（RAW 直通）** | **原字节**（删原文件后 cmp 一致） | **不变 ✓** | 一致 ✓ |
+| **grz `--keep-original-gz`（RAW 直通）** | **原字节**（删原文件后 cmp 一致） | **不变 ✓** | 一致 ✓ |
 | GTZ 3.0 | 明文 `*.fq`（格式改变，原 .gz 不还原） | 不还原 | 一致 ✓ |
 
 **勘误后的结论**：
 1. **genozip 对 plain .fq.gz 不提供文件级 md5 同一**——默认与 `--bgzf=exact`
    都不行（只保证内容无损 + .gz 重压缩）。字节同一（discovery + isizes/digests
    + `--bgzf=exact`）是 **BGZF 专属**能力，且本次连 BGZF 都未复现（根因未确诊）。
-2. **grz `--gz-identity`（RAW 直通）是目前唯一验证可行的 plain .gz 文件级
+2. **grz `--keep-original-gz`（RAW 直通）是目前唯一验证可行的 plain .gz 文件级
    md5 同一手段**——对这一需求不是"落后 genozip"，而是 genozip 没有该能力。
 3. 先前"grz 24.1x > genozip 21.7x 因 genozip 整体压缩字节流"的说法**错误**：
    genozip 同样存文本（内容级），比率差来自 grz 列式 codec 更优，与"压字节流"无关。
@@ -326,12 +326,14 @@ token：match 94.2%）**：
 级建模（DMC/PPM 类：距离/长度从历史预测），非转码+通用压缩可达。
 
 **裁定**：
-1. "默认 identity"语义（identity+genozip 级比率兼得）**不成立**——转码
-   路线 identity 只能到 1.38x（列式 2.81x 的 halves），追平 genozip 需
-   上下文混音建模（月级工程，低频功能不值）。
+1. "既字节同一又高比率"（~1.5MB + 文件 md5 不变）**无现实路径**——token
+   转码只到 1.38x；好比率的字节同一需重压缩匹配生成器（脆弱、版本敏感）
+   或上下文混音建模（月级工程）。**且 genozip 对普通 .gz 亦不提供文件级
+   同一**（§8.5 复核：默认/--bgzf=exact 均字节不同）——故 G2 不是"追不上
+   genozip"，而是该功能本身固有昂贵、连标杆都放弃，低频需求不值投入。
 2. G2 全量实现**搁置**；PoC 与重建回路保留为已验证基础（未来若立项
    token 流上下文建模可直接复用）。
-3. 维持保守语义：默认列式（比率优先）+ `--gz-identity` opt-in（RAW 直通，
+3. 维持保守语义：默认列式（比率优先）+ `--keep-original-gz` opt-in（RAW 直通，
    1.22x）。方案 A 转码相对 RAW 仅 +12%（3.46→3.05MB），集成成本周级，
    不值。
 4. 主力转向路线 B（BAM 列 codec，主战场 16-19% 差距）。
