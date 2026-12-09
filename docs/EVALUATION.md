@@ -170,6 +170,12 @@ wgs_aviti/atac_hiseq 上崩溃性落后（新平台水土不服）。
 | genozip + GRCh38 参考 | 6.30 | 2.57x |
 | CRAM（samtools 1.25，参考） | 6.55 | 2.47x |
 | grz + 参考（64MB VBlock 档） | 6.64 | 2.44x |
+| GTZ 3.0 + GRCh38 参考（**强制**） | 10.31 | 1.57x |
+
+GTZ 的 BAM 模式**必须 --ref**（无参考 BAM 不可压，报错拒绝）；99s 完成
+（含一次性参考转换 + 内置解压自检），独立记录流 md5 验证无损。垫底幅度：
+比 genozip 无参考大 82%、比 grz 大 55%、比 CRAM 大 57%——GTZ（2020 停更）
+到 genozip 15.x 的 BAM codec 迭代差距直观可见（genozip 比 GTZ 小 45%）。
 
 样本上 genozip 无参考 BAM 最好——比 CRAM 好 14%、比 grz 好 15%。
 genozip BAM+参考在样本与全文件上都比其无参考模式差（样本 +11%、全文件
