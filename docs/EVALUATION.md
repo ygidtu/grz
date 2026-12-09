@@ -198,3 +198,48 @@ genozip BAM+参考在样本与全文件上都比其无参考模式差（样本 +
   ② 比对器剪接/indel 支持 + 参考差分编码效率（追 genozip 参考模式
   23–28%）；③ BAM 列 codec（追 genozip 无参考 BAM 16.5%）；
   ④ 索引磁盘缓存。
+
+## 9. 分格式差距总结与提升路线（2026-12-09，全部实测口径）
+
+### 9.1 差距一览（grz vs 各格式最强者）
+
+| 格式/场景 | 最强者 | grz 差距 | 差距来源（实测/推断） |
+|---|---|---|---|
+| FASTQ 无参考·wgs_aviti | **grz**（领先 genozip 15.9%、GTZ 2.1×） | — | grz 优势区：新平台高冗余 WGS，LZMA/bzip2 列式吃透读间冗余 |
+| FASTQ 无参考·atac_hiseq | **grz**（领先 genozip 10.1%、GTZ 2.4×） | — | 同上 |
+| FASTQ 无参考·mouse_rnaseq | genozip 8.16 MiB | **+3.8%** | 质量编码（DOMQ 系）差距小口径 |
+| FASTQ 无参考·atac_nextseq | genozip 1.97 MiB | **+10.7%** | 质量编码 + 重复建模 |
+| FASTQ 无参考·orf | GTZ 5.50 MiB | **+12.2%** | 靶向高重复数据：对手的质量/序列专用编码更强 |
+| FASTQ 无参考·amplicon | GTZ 1.85 MiB | **+21.6%** | 最差项：扩增子高度重复 + 质量集中，grz 无专用建模 |
+| FASTQ 参考·mouse×mm10 | genozip 3.86 MiB | **+39%** | ① 剪接读（占已比对 15.5%，以 20-39 错配编码）② 每错配 ~2B 进通用压缩器 ③ indel 回退字面 |
+| FASTQ 参考·wgs×GRCh38 | genozip 4.13 MiB | **+31%** | 位置/错配编码效率（genozip 有专用 refhash/位置表） |
+| BAM 全文件 | genozip 无参考 8.44 GiB | **+19.8%** | 列 codec 全面差距；grz 最优模式（带参考）10.11 GiB |
+| BAM vs CRAM | **grz 领先 21.8%** | — | grz 优势区 |
+| BAM 压缩速度 | genozip 4:30（grz 7:01，**93×**） | — | ART 逐记录 expected_bases Vec 分配（12 亿次）+ 全候选评估 |
+| BAM 压缩内存 | **grz 领先**（9-30GB vs genozip 106GB） | — | grz 优势区 |
+| SAM/VCF/CRAM 输入 | 未测 | — | 横评覆盖缺口 |
+
+### 9.2 提升路线（按 ROI 排序）
+
+**P0 压缩速度（BAM 7h → 目标 <1h，纯工程无比率损失）**
+- ART 路径：expected_bases 的逐记录 Vec 分配 → 复用缓冲/就地计算（12 亿次堆分配是最大嫌疑）
+- 大 BAM 默认走 --fast 式探测（首块定 winner，后续单路）：候选评估省 ~60-70%
+- 验证手段：rep.bam/分段全文件计时回归
+
+**P1 参考模式比率（追 genozip 的 23-28%）**
+- 剪接感知比对：双锚点 split 对齐（同 contig 两簇 + 一致内含子间隔）——RNA-seq 最大单项
+- indel 感知扩展：种子对推断缺口 + 带状 DP 验证
+- 编码效率：错配 offset 差分 + 2bit base 打包；位置列排序差分（需置换表，净收益待测）
+- 索引磁盘缓存（UX：免每次 38-50s 重建；genozip .ref.genozip / GTZ .rbin2 同款）
+
+**P2 无参考 FASTQ 比率（最差 amplicon +21.6%）**
+- 质量编码升级：按 cycle 上下文建模的算术编码器（评估结论：LZMA/bz2 已近 H0 下界，
+  进一步收益需专用模型；对靶向/扩增子类数据收益最大）
+- SEQ 重复建模：homopolymer/串联重复专用编码（genozip HOMP 思路，独立实现）
+
+**P3 BAM 列 codec（追 genozip 16.5%）**
+- TAGS 列式化 + MD 标签推导删除（已估 2-4%）
+- 64MB VBlock 档下 NAME/QUAL 已近熵底（1.17/1.4B rec），剩余空间在 SEQ/QUAL 建模
+
+**持续优势区（保持并宣传）**：md5 审计链、流式低内存解压、纯 Rust 自主可控、
+新平台数据（wgs_aviti/atac_hiseq）对 GTZ 的 2.1-2.4×、BAM 对 CRAM 的 21.8%。
