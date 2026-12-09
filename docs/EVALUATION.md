@@ -47,9 +47,11 @@ wgs_aviti +111% 反超；参考模式 mouse 上 grz 好 26.3%——详见 §3b�
 数据与参考的冗余结构：RNA-seq/ATAC 大，WGS 小（读间冗余本就被 LZMA 吃透）。
 比对器：153 μs/读/核（VBlock 内并行后整体 ~5 μs/读）；索引 mm10 38 s/8.2 GB、
 人基因组 ~50 s/~10 GB（**已有磁盘缓存** `~/.cache/grz/`，二次运行 ~4s 加载）。
-v1 限制：只支持替换（indel 回退）。~~不支持剪接~~ **已支持**（P1a：同 contig
-正链双簇 split 检测 + `SEQREF_SPLIT` blob，mouse RNA-seq×mm10 参考差分
-5,636,088 → 5,384,364 B，**−4.47%**，md5 无损；单段路径字节级不变）。
+**剪接/gap 支持已落地**（P1a+P1b，2026-12-09）：同 contig 正链双簇 gap 对齐
+（split=大 gap、deletion=小 gap≥1bp，blob 格式 `SEQREF_SPLIT`）：
+mouse RNA-seq×mm10 参考差分 5,636,088 → 5,367,879 B（**累计 −4.76%**：
+split −4.47% + deletion −0.31%），md5 无损。v1 仍限：只支持替换+缺失
+（插入回退字面，minimap2 量化 indel 读占 2.6-4.5%，其中插入型待后续）。
 
 ### 3b. GTZ 3.0 参考模式对照（2026-12-09 实测，mouse_rnaseq_1.fq.gz × mm10）
 
