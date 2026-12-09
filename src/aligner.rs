@@ -716,7 +716,7 @@ mod tests {
 
     #[test]
     fn index_cache_roundtrip_and_reject() {
-        use std::io::{Read as _, Write as _};
+        use std::io::Write as _;
         let r = synth_ref(&[(20_000, "ctg1", 1234), (12_000, "ctg2", 5678)]);
         let idx = RefIndex::build(&r).unwrap();
         assert!(!idx.entries.is_empty());
