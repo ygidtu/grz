@@ -25,6 +25,8 @@ pub const FORMAT_FASTQ: u8 = 1;
 pub const FORMAT_SAM: u8 = 2;
 pub const FORMAT_BAM: u8 = 3;
 pub const FORMAT_VCF: u8 = 4;
+/// 原始字节流直通（--gz-identity）：不做格式解析，解压还原原文件字节。
+pub const FORMAT_RAW: u8 = 5;
 
 pub const DEFAULT_VBLOCK_BYTES: usize = 4 * 1024 * 1024;
 
@@ -950,12 +952,13 @@ pub fn info(container: &[u8]) -> GzResult<FileMeta> {
 // ------------------------- 格式注册表 -------------------------
 
 pub fn format_from_id(id: u8) -> GzResult<Box<dyn FormatCodec>> {
-    use crate::parse::{bam::Bam, fastq::Fastq, sam::Sam, vcf::Vcf};
+    use crate::parse::{bam::Bam, fastq::Fastq, raw::Raw, sam::Sam, vcf::Vcf};
     match id {
         FORMAT_FASTQ => Ok(Box::new(Fastq)),
         FORMAT_SAM => Ok(Box::new(Sam)),
         FORMAT_BAM => Ok(Box::new(Bam)),
         FORMAT_VCF => Ok(Box::new(Vcf)),
+        FORMAT_RAW => Ok(Box::new(Raw)),
         _ => Err(GzError::UnsupportedFormat(format!("未知格式 id={id}"))),
     }
 }
@@ -986,6 +989,7 @@ pub fn format_name(id: u8) -> &'static str {
         FORMAT_SAM => "SAM",
         FORMAT_BAM => "BAM",
         FORMAT_VCF => "VCF",
+        FORMAT_RAW => "RAW",
         _ => "UNKNOWN",
     }
 }

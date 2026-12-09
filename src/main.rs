@@ -84,6 +84,11 @@ struct CompressArgs {
     /// 比率约 +0.5–2%，压缩更快；适合吞吐优先、可接受轻微体积损失的场景。
     #[arg(long)]
     fast: bool,
+    /// 原始字节流直通（仅 .gz 输入）：原文件整个字节流入容器，解压还原
+    /// **文件级 md5 不变**（牺牲比率换字节同一——默认列式路径比率更好，
+    /// 但解压重打包 gzip 容器、文件级 md5 变）。与 -r/-R 不兼容。
+    #[arg(long, conflicts_with_all = ["reference", "embed_ref"])]
+    gz_identity: bool,
 }
 
 #[derive(clap::Args)]
@@ -128,6 +133,8 @@ enum InputKind {
     Plain,
     GzText,
     Bam,
+    /// 原始字节流（--gz-identity 直通）：不解压 gzip，原样读入。
+    Raw,
 }
 
 fn main() {
@@ -216,10 +223,13 @@ fn open_write(path: &Path, force: bool) -> GzResult<Box<dyn Write>> {
 
 /// 依据扩展名或 --format 选择解析器与输入解码方式。reference 存在时：
 /// BAM/SAM 使用 ART 差分编解码器；FASTQ 使用参考比对存位置（FastqWithRef）。
+/// gz_identity（--gz-identity）：.gz 输入走原始字节流直通（文件级 md5 同一），
+/// 明文输入报错（本就字节同一、无需直通），其余格式暂不支持。
 fn pick_format(
     path: &Path,
     explicit: Option<&str>,
     reference: Option<&Arc<Reference>>,
+    gz_identity: bool,
 ) -> GzResult<(Box<dyn FormatCodec>, InputKind)> {
     let name = match explicit {
         Some(s) => s.to_ascii_lowercase(),
@@ -256,6 +266,12 @@ fn pick_format(
         }
     };
     match name.as_str() {
+        "fastq.gz" | "fq.gz" | "vcf.gz" if gz_identity => {
+            Ok((Box::new(genozip_rs::parse::raw::Raw), InputKind::Raw))
+        }
+        _ if gz_identity => Err(GzError::UnsupportedFormat(format!(
+            "--gz-identity 仅支持 .gz 输入（明文输入解压本就字节级一致；BAM 暂不支持）: {name}"
+        ))),
         "fastq" | "fq" => {
             let codec: Box<dyn FormatCodec> = match reference {
                 Some(r) => {
@@ -316,7 +332,7 @@ fn open_input(path: &Path, kind: InputKind, prog: Option<&IoProgress>) -> GzResu
         None => raw,
     };
     Ok(match kind {
-        InputKind::Plain => raw,
+        InputKind::Plain | InputKind::Raw => raw,
         InputKind::GzText => Box::new(MultiGzDecoder::new(raw)),
         InputKind::Bam => Box::new(BgzfReader::new(raw)),
     })
@@ -491,7 +507,7 @@ fn cmd_compress(a: &CompressArgs, quiet: bool, show_progress: bool) -> anyhow::R
         .map(|p| load_reference(p).map(Arc::new))
         .transpose()
         .map_err(anyhow::Error::from)?;
-    let (fmt, kind) = pick_format(&a.input, a.format.as_deref(), reference.as_ref())
+    let (fmt, kind) = pick_format(&a.input, a.format.as_deref(), reference.as_ref(), a.gz_identity)
         .map_err(anyhow::Error::from)?;
     let prog =
         IoProgress::for_input(&a.input, &format!("压缩 {}", input_label(&a.input)), show_progress);
@@ -552,7 +568,16 @@ fn cmd_compress(a: &CompressArgs, quiet: bool, show_progress: bool) -> anyhow::R
             out_path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
         let entries = vec![
             (container::md5_hex(&grz_md5), grz_name),
-            (container::md5_hex(&stats.content_md5), plain_content_name(&orig_name)),
+            // identity 模式（--gz-identity）：内容物 = 原文件字节本身（.gz 容器
+            // 完整还原），名字保留原 .gz 名；默认列式路径内容为解压明文（剥 .gz）
+            (
+                container::md5_hex(&stats.content_md5),
+                if a.gz_identity {
+                    orig_name.clone()
+                } else {
+                    plain_content_name(&orig_name)
+                },
+            ),
         ];
         write_md5_sidecar(&out_path, entries).map_err(anyhow::Error::from)?;
         sidecar_written = true;
@@ -593,11 +618,15 @@ enum OutMode {
     Gzip,
     /// BGZF（BAM 始终如此）。
     Bgzf,
+    /// 原始字节流直通（FORMAT_RAW，--gz-identity 产物）：直写不包 gzip，
+    /// 默认输出名用容器内原始名（还原 .gz 文件本体，文件级 md5 同一）。
+    Raw,
 }
 
 /// 依据模式推导默认输出路径（未显式 `-o` 时）。
 fn derive_out_path(input: &Path, orig_name: &str, keep_name: bool, mode: OutMode) -> PathBuf {
-    let base = if keep_name && !orig_name.is_empty() {
+    // RAW 直通：输出即原文件字节，默认名恒用容器内原始名（含 .gz 后缀）
+    let base = if (keep_name || mode == OutMode::Raw) && !orig_name.is_empty() {
         orig_name.to_string()
     } else {
         let s = input.to_string_lossy().to_string();
@@ -619,6 +648,7 @@ fn derive_out_path(input: &Path, orig_name: &str, keep_name: bool, mode: OutMode
                 format!("{base}.bam")
             }
         }
+        OutMode::Raw => base,
     };
     PathBuf::from(named)
 }
@@ -646,6 +676,11 @@ fn cmd_decompress(a: &DecompressArgs, show_progress: bool) -> anyhow::Result<()>
     }
     let hdr = container::read_header(&mut f).map_err(anyhow::Error::from)?;
     f.seek(SeekFrom::Start(0)).map_err(anyhow::Error::from)?;
+    // RAW 直通：输出名须用容器内原始名（.gz 还原），原始名在 footer——
+    // 流式路径不解析 footer，回退全量缓冲路径（identity 场景文件规模可控）
+    if hdr.format_id == container::FORMAT_RAW {
+        return cmd_decompress_buffered(a, show_progress);
+    }
     let is_bam = hdr.format_id == container::FORMAT_BAM;
     let mode = if is_bam {
         if a.plain_text {
@@ -685,6 +720,11 @@ fn cmd_decompress(a: &DecompressArgs, show_progress: bool) -> anyhow::Result<()>
             let mut w = file_writer;
             container::decompress_parallel(&mut br, &mut w, reference, a.threads, a.level, false)
         }
+        OutMode::Raw => {
+            // 直通：解码字节即原文件字节，直写（不包 gzip）
+            let mut w = file_writer;
+            container::decompress_parallel(&mut br, &mut w, reference, a.threads, a.level, false)
+        }
     };
     prog.finish();
     let stats = res.map_err(anyhow::Error::from)?;
@@ -710,7 +750,13 @@ fn cmd_decompress_buffered(a: &DecompressArgs, show_progress: bool) -> anyhow::R
     }
     let parsed = container::parse_container(&container).map_err(anyhow::Error::from)?;
     let is_bam = parsed.header.format_id == container::FORMAT_BAM;
-    let mode = if is_bam {
+    let is_raw = parsed.header.format_id == container::FORMAT_RAW;
+    let mode = if is_raw {
+        if a.plain_text {
+            progress::eprintln_wrapped("grz: 提示：RAW 直通输出为原文件字节，--plain-text 对其无效");
+        }
+        OutMode::Raw
+    } else if is_bam {
         if a.plain_text {
             progress::eprintln_wrapped("grz: 提示：BAM 输出始终为 BGZF，--plain-text 对其无效");
         }
@@ -750,6 +796,11 @@ fn cmd_decompress_buffered(a: &DecompressArgs, show_progress: bool) -> anyhow::R
             container::decompress_parallel(&container[..], &mut w, reference, a.threads, a.level, true)
         }
         OutMode::Plain => {
+            let mut w = file_writer;
+            container::decompress_parallel(&container[..], &mut w, reference, a.threads, a.level, false)
+        }
+        OutMode::Raw => {
+            // 直通：解码字节即原文件字节，直写（不包 gzip）
             let mut w = file_writer;
             container::decompress_parallel(&container[..], &mut w, reference, a.threads, a.level, false)
         }
@@ -933,11 +984,11 @@ fn cmd_compress_paired(a: &CompressArgs, quiet: bool, show_progress: bool) -> Re
         .input2
         .as_ref()
         .ok_or_else(|| GzError::UnsupportedFormat("--paired 需要第二个输入 (R2)".into()))?;
-    let (fmt1, kind1) = pick_format(&a.input, a.format.as_deref(), None)?;
+    let (fmt1, kind1) = pick_format(&a.input, a.format.as_deref(), None, false)?;
     if fmt1.format_id() != container::FORMAT_FASTQ {
         return Err(GzError::UnsupportedFormat("paired 目前仅支持 FASTQ".into()));
     }
-    let (fmt2, kind2) = pick_format(r2, a.format.as_deref(), None)?;
+    let (fmt2, kind2) = pick_format(r2, a.format.as_deref(), None, false)?;
     if fmt2.format_id() != container::FORMAT_FASTQ {
         return Err(GzError::UnsupportedFormat("paired 目前仅支持 FASTQ".into()));
     }
@@ -1072,5 +1123,7 @@ fn out_name_for(name: &str, mode: OutMode) -> String {
             name.strip_suffix(".gz").map(|s| s.to_string()).unwrap_or_else(|| name.to_string())
         }
         OutMode::Bgzf => name.to_string(),
+        // paired 容器不会是 RAW 直通格式——防御分支：原名直用
+        OutMode::Raw => name.to_string(),
     }
 }

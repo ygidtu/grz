@@ -1,5 +1,8 @@
 ## [Unreleased]
 
+### Added
+- **`--gz-identity`：原始字节流直通（文件级 md5 同一，可选）**：`.gz` 输入把原文件整个字节流入容器（新 `FORMAT_RAW=5` + `src/parse/raw.rs` 直通 codec，`scan_vblock` 按字节切块/单段 RAW_BLOB），解压零参数还原原文件字节（输出名恒用容器内原始名，流式路径回退缓冲路径取 footer 原名）。与 `-r/-R` clap 冲突拦截；明文输入报错；BAM 暂不接入。清单内容行保留 .gz 原名与原文件 md5。实测（atac_hiseq_1.fq.gz 干净往返字节级一致）：identity 1.22x vs 列式 24.1x（+131%，deflate 流通用压缩近不可压、level 9 仅省 10KB）；genozip 1.59MiB 兼得字节同一（专用建模差距 2.1×，gz 专用 codec 列为后续候选）。测试：raw codec 单测（切块/往返/结构拒绝）+ roundtrip 多 VBlock 集成。
+
 ### Changed
 - **参考参数重设计（genozip 式大小写语义）**：`-r/--reference` = 外部参考（解压需同一参考；等价 genozip `-e`），`-R/--embed-ref <PATH>` = 参考 zstd 打包进 .grz（解压免参考、自包含分发；等价 genozip `-E`），二者互斥（clap conflicts）。删除 `--embed-reference` 长参数——0.2.0 昨日才引入、无存量依赖，不保留兼容别名。decompress/verify 的 `--reference` 同步获得 `-r` 短选项；NeedsReference 错误消息改为格式无关并提示 `-R`。
 

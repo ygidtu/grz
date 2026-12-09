@@ -5,6 +5,7 @@
 //! 切出一个 VBlock，使压缩器无需把整个文件读入内存。
 pub mod bam;
 pub mod fastq;
+pub mod raw;
 pub mod sam;
 pub mod vcf;
 
@@ -19,7 +20,7 @@ pub struct SectionData {
 }
 
 /// `scan_vblock` 的返回：一个 VBlock 覆盖的字节数与其中的记录数。
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VblockSpan {
     pub bytes: usize,
     pub records: usize,

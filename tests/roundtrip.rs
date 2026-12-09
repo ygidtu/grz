@@ -120,3 +120,20 @@ fn info_reports_fields() {
     assert_eq!(m.original_size, SAMPLE.len() as u64);
     assert_eq!(m.section_breakdown.len(), 5); // QNAME_LEN,QNAME,SEQ_LEN,SEQ,QUAL
 }
+
+#[test]
+fn raw_passthrough_roundtrip_multi_vblock() {
+    use genozip_rs::parse::raw::Raw;
+    // 模拟 gz 字节流：gzip 魔数头 + 伪随机体（含全 256 种字节值）
+    let mut data: Vec<u8> = vec![0x1f, 0x8b, 0x08, 0x00];
+    for i in 0..300_000u32 {
+        data.push(i.wrapping_mul(2654435761).rotate_left(13) as u8);
+    }
+    // 小 VBlock 强制多块（每块独立压缩再拼接，验证字节级还原）
+    let c = container::compress(&data, &Raw, &opts(64 * 1024, Strategy::Auto)).unwrap();
+    let back = container::decompress(&c).unwrap();
+    assert_eq!(back, data, "RAW 直通多 VBlock 往返应字节级一致");
+    // 单块路径
+    let c1 = container::compress(&data, &Raw, &opts(1 << 30, Strategy::Auto)).unwrap();
+    assert_eq!(container::decompress(&c1).unwrap(), data);
+}

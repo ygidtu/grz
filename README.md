@@ -146,7 +146,7 @@ grz verify sample.art.grz -r ref.fa
 - **压缩时默认生成** `<输出>.md5`（`--no-md5` 关闭），标准 GNU md5sum 格式（text 模式，`md5sum -c` 直接可用）：
   - 第一行：`.grz` 本身（分发产物完整性）；
   - 之后每行一个**内容物**（解压明文，即 `zcat 原文件.gz | md5sum` 的值；paired 为 R1/R2 两行）。
-- **设计原则**：md5 锚定**内容物**而非 gzip 容器字节——同一份明文可由任何 gzip 实现产生字节不同但解压结果相同的合法 `.gz`（实测 gzip CLI ≠ zlib ≠ libdeflate，且 bgzip 1.25 块边界随版本变化，无法从"header+压缩率"复现原 md5）。gz 文件本身的旧 md5 与重建的 md5 **必然不同**（GTZ/genozip 同样如此），数据同一性由**内容物 md5 相等**证明。
+- **设计原则**：md5 锚定**内容物**而非 gzip 容器字节——同一份明文可由任何 gzip 实现产生字节不同但解压结果相同的合法 `.gz`（实测 gzip CLI ≠ zlib ≠ libdeflate，且 bgzip 1.25 块边界随版本变化，无法从"header+压缩率"复现原 md5）。默认路径下 gz 文件本身的旧 md5 与重建的 md5 不同，数据同一性由**内容物 md5 相等**证明。（勘误：genozip 实测可还原原 .gz 字节级一致；需要文件级 md5 同一见下文 `--gz-identity`。）
 - **接收方对账**（`.grz` 与 `.md5` 放在同一目录）：
   ```bash
   md5sum -c a.fastq.gz.grz.md5        # .grz 行；-p 解压后内容行也全绿
@@ -158,6 +158,11 @@ grz verify sample.art.grz -r ref.fa
   zcat a.fastq.gz | md5sum            # == 清单中的内容行
   ```
 - **解压自动对账**：`grz decompress` 时若 `<输入>.md5` 存在，解压完成即自动比对内容 md5，通过则打印 `gz: 内容 md5 对账通过 [...]`，**不符报错并退出码 2**（`--paired` 同样支持，两行按文件名对应）。清单缺失则跳过（兼容旧文件）。
+
+### 字节级同一（`--gz-identity`，可选）
+- **场景**：上游流水线/分发方校验 **.gz 文件本身的 md5**（而非解压内容）。默认列式路径拆 gzip 容器做记录编码（比率好得多），解压重打包 gzip 容器——内容无损但文件级 md5 变。
+- **行为**：`grz compress a.fq.gz --gz-identity` 把原文件**整个字节流**原样入容器（`FORMAT_RAW` 直通 codec，不做格式解析）；解压零参数（容器自描述），还原即原文件字节，**文件级 md5 不变**。清单内容行同名同 md5。与 `-r/-R` 不兼容（clap 拦截）；明文输入报错（本就字节同一）；BAM 暂不支持。
+- **实测代价（atac_hiseq_1.fq.gz，诚实口径）**：identity 3.46MB（1.22x） vs 列式 1.43MB（24.1x）——**+131%**。deflate 流对通用压缩器接近不可压（level 9 仅再省 10KB），这是直通实现的第一版上限。对照：genozip 1.59MiB 同时做到字节同一（其内部对 gz 结构有专门建模，差距 2.1×）——"字节同一"不天然贵，通用直通是起步实现；专用 gz codec 是可立项的后续优化。
 
 ## 库 API
 ```rust
