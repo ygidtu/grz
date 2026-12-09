@@ -444,7 +444,8 @@ impl Aligner {
     }
 
     /// 双链种子枚举：返回 (minimizer key, k-mer 在 read 中的起始偏移, rev)。
-    fn seeds(read: &[u8]) -> Vec<(u64, usize, bool)> {
+    /// pub：供离线分析工具（examples/refstats）诊断未比对读的锚点情况。
+    pub fn seeds(read: &[u8]) -> Vec<(u64, usize, bool)> {
         let n = read.len();
         let span = K + W - 1;
         let mut out = Vec::new();
