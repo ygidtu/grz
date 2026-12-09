@@ -659,8 +659,12 @@ pub fn decompress_stream<R: Read, W: Write>(
     // 内嵌参考：从容器读取并解压构造 Reference（无需外部 --reference）；否则要求外部参考。
     let reference = if embed_ref {
         let blob = read_exact(&mut reader, ref_comp_len as usize)?;
-        let fasta = Compressor::Zstd.decode(&blob)?;
-        let r = std::sync::Arc::new(crate::reference::Reference::from_fasta(&fasta)?);
+        // 流式解压 + 流式解析：避免"解压副本 + 全量解析"的额外 2× 峰值
+        let zdec = zstd::stream::read::Decoder::new(std::io::Cursor::new(&blob))
+            .map_err(|e| GzError::Codec(format!("内嵌参考解压初始化失败: {e}")))?;
+        let r = std::sync::Arc::new(crate::reference::Reference::from_fasta_read(
+            std::io::BufReader::with_capacity(1 << 20, zdec),
+        )?);
         if r.digest() != ref_digest {
             return Err(GzError::Integrity { expected: ref_digest, actual: r.digest() });
         }
@@ -1089,8 +1093,12 @@ pub fn decompress_parallel<R: Read, W: Write>(
     // 内嵌参考：从容器读取并解压构造 Reference（无需外部 --reference）；否则要求外部参考。
     let reference = if embed_ref {
         let blob = read_exact(&mut reader, ref_comp_len as usize)?;
-        let fasta = Compressor::Zstd.decode(&blob)?;
-        let r = std::sync::Arc::new(crate::reference::Reference::from_fasta(&fasta)?);
+        // 流式解压 + 流式解析：避免"解压副本 + 全量解析"的额外 2× 峰值
+        let zdec = zstd::stream::read::Decoder::new(std::io::Cursor::new(&blob))
+            .map_err(|e| GzError::Codec(format!("内嵌参考解压初始化失败: {e}")))?;
+        let r = std::sync::Arc::new(crate::reference::Reference::from_fasta_read(
+            std::io::BufReader::with_capacity(1 << 20, zdec),
+        )?);
         if r.digest() != ref_digest {
             return Err(GzError::Integrity { expected: ref_digest, actual: r.digest() });
         }

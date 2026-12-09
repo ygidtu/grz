@@ -54,8 +54,9 @@ struct CompressArgs {
     /// 覆盖格式检测：fastq | sam | bam | vcf
     #[arg(long)]
     format: Option<String>,
-    /// VBlock 大小（MB）。0（默认）= 自适应：输入磁盘大小/128，钳制 [4, 64]MB——
-    /// 大 VBlock 给 LZMA/bzip2 更多上下文（BAM 实测 4→64MB 比率 −5%），/128 保证并行度。
+    /// VBlock 大小（MB）。0（默认）= 自适应：输入磁盘大小/128，钳制 [4, 16]MB——
+    /// 大 VBlock 给 LZMA/bzip2 更多上下文（比率更好），但内存随并行任务数线性涨；
+    /// /128 保证并行度。极限比率+内存充裕可显式 --vblock-mb 64。
     #[arg(long, default_value_t = 0.0)]
     vblock_mb: f64,
     #[arg(long, default_value = "auto")]
@@ -293,12 +294,12 @@ fn pick_format(
     }
 }
 
-/// 加载参考 FASTA。
+/// 加载参考 FASTA（流式逐行解析：峰值内存 ≈ 参考本体，避免全量读入的 2× 峰值）。
 fn load_reference(path: &Path) -> GzResult<Reference> {
-    let bytes = std::fs::read(path).map_err(|e| {
+    let file = std::fs::File::open(path).map_err(|e| {
         GzError::Io(std::io::Error::new(e.kind(), format!("参考 {}: {e}", path.display())))
     })?;
-    Reference::from_fasta(&bytes)
+    Reference::from_fasta_read(std::io::BufReader::with_capacity(1 << 20, file))
 }
 
 fn open_input(path: &Path, kind: InputKind, prog: Option<&IoProgress>) -> GzResult<Box<dyn Read>> {
@@ -450,13 +451,15 @@ fn check_paired_md5(
 // ------------------------- 子命令 -------------------------
 
 /// 解析 VBlock 字节数：`explicit_mb > 0` 时直接用；否则自适应——
-/// 输入磁盘大小 / 128，钳制 [4MB, 64MB]。
-/// 依据：大 VBlock 给 LZMA/bzip2 更长上下文（BAM 实测 4→64MB 比率 −5%，
-/// 64MB 为饱和点）；/128 保证 ≥128 个 VBlock 供多线程；4MB 下限保持小文件
-/// 的并行度与低内存（与旧默认一致）。stdin（大小未知）回退 4MB。
+/// 输入磁盘大小 / 128，钳制 [4MB, 16MB]。
+/// 依据：大 VBlock 给 LZMA/bzip2 更长上下文（BAM 实测 4→16MB 比率 −3.7%），
+/// 但每任务流水线内存随 VBlock 线性涨（BAM 全文件实测 64MB 上限时峰值 30GB
+/// ——16MB 上限约省 3/4，比率只让 ~1.5%）；/128 保证 ≥128 个 VBlock 供多线程；
+/// 4MB 下限保持小文件的并行度与低内存（与旧默认一致）。stdin（大小未知）回退 4MB。
+/// 追求极限比率且内存充裕：显式 `--vblock-mb 64`。
 fn resolve_vblock_bytes(explicit_mb: f64, input_bytes: u64) -> usize {
     const MIN: usize = 4 * 1024 * 1024;
-    const MAX: usize = 64 * 1024 * 1024;
+    const MAX: usize = 16 * 1024 * 1024;
     if explicit_mb > 0.0 {
         return (explicit_mb.max(0.001) * 1024.0 * 1024.0) as usize;
     }
