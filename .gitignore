@@ -19,3 +19,6 @@
 
 # 说明：本项目含可执行二进制 (gz)，按 Cargo 惯例保留 Cargo.lock（不忽略）。
 .bench/
+
+# bench 运行产物（baseline.csv 入库，runs/ 不入库）
+scripts/bench/results/runs/
