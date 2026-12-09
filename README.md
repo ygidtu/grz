@@ -228,7 +228,7 @@ let back = pbwt::decode_pbwt(&enc);                // 还原矩阵
 ### 结论（诚实记录）
 
 - **grz auto 已追平 xz -9e 的量级**：6.17 vs 5.75 MiB（差 7.3%），而压缩快约 20×（8.8s/32 线程 vs 188s 单线程）、解压快一个数量级。极限比率冷归档仍可选 xz -9e，但日常场景 grz 已够用。
-- **GTZ 3.0 仍是无参考模式的比率冠军**（单端 23.3x、双端 19.05x；grz 落后 12–14%），其 dualfqz 质量编码强于本项目现有 codec。但注意：在**可给出参考**的数据上，grz 的参考差分模式大幅反超任何无参考工具（见下节，mouse RNA-seq −36.6%）。
+- **GTZ 3.0 无参考比率互有胜负、数据相关**：ORF 数据 GTZ 好 12%（23.3x vs 20.8x）、ATAC 好 9.3%、mouse RNA-seq 仅好 1.7%；但 wgs_aviti（Element AVITI 新测序仪）grz 反超 **2.1×**（GTZ 2020 年版对新平台数据水土不服）。GTZ 也有 FASTQ 参考模式（`--ref`，默认打包参考、自包含）——mouse × mm10 实测 GTZ 7.29 MiB vs grz 5.37 MiB，**grz 参考模式好 26.3%**（见 EVALUATION.md §3b）。GTZ 的历史价值在下游生态（STAR/hisat2/bwa 直读 .gtz），已随公司停运不可得。
 - **本数据上 `--paired` 联合编码暂不敌 R1/R2 各自独立**（15.84 vs 15.32 MiB）：bzip2/LZMA 列式压缩变强后，联合编码的 mate 窗口开销不再划算——联合编码路径待重新评估。
 - **genozip 官方宣称 2–5x better than gzip**（GitHub README/作者 seqanswers 回复/ABACBS 报告）；本数据上 grz 对 gzip -6 为 1.85×（20.79x vs 11.24x），在其宣称区间内。
 - 复现命令与各档位见仓库 `scripts/`（待补充）与上表档位列。

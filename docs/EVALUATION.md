@@ -30,8 +30,9 @@ paired（ORF 双端 268.8 MB）：15.84 MB（16.2x），12.7 s。
 | **grz** | auto | **6.17 MB** | **20.8x** | **8.8 s（32t）** |
 | grz | --fast | 6.29 MB | 20.4x | 7.7 s（32t） |
 
-**定位**：比率与 brotli -q11/xz -9e 同档（差 7% 以内），速度快 1–2 个数量级；
-比 GTZ 落后 12%（无参考模式的已知差距，质量编码是主因）。
+**定位**：与 brotli -q11/xz -9e 同档（差 7% 以内），速度快 1–2 个数量级。
+对 GTZ 3.0 的差距是**数据相关**的（ORF −12%、ATAC −9.3%、mouse −1.7%、
+wgs_aviti +111% 反超；参考模式 mouse 上 grz 好 26.3%——详见 §3b）。
 
 ## 3. FASTQ 参考差分（`-r`，内置 minimizer 比对器）
 
@@ -47,6 +48,25 @@ paired（ORF 双端 268.8 MB）：15.84 MB（16.2x），12.7 s。
 比对器：153 μs/读/核（VBlock 内并行后整体 ~5 μs/读）；索引 mm10 38 s/8.2 GB、
 人基因组 ~50 s/~10 GB（一次性，暂无磁盘缓存）。v1 限制：不支持剪接
 （RNA-seq 跨外显子读回退）、只支持替换（indel 回退）。
+
+### 3b. GTZ 3.0 参考模式对照（2026-12-09 实测，mouse_rnaseq_1.fq.gz × mm10）
+
+更正此前"GTZ 无 FASTQ 参考模式"的错误说法——GTZ 有 `--ref`，且**默认把用到的
+参考数据打包进 .gtz**（自包含，解压免参考；`--donot-pack-ref` 才需要外部参考），
+解压产物 md5 与原文一致。另有参考二进制磁盘缓存（`~/.config/gtz/*.rbin2`，
+mm10 → 650MB，2bit/碱基；grz 暂无对应机制，每次重建索引）。
+
+| 模式 | GTZ 3.0 | grz | 对比 |
+|---|---:|---:|---|
+| 无参考 | 8.33 MiB | 8.47 MiB | GTZ 好 1.7% |
+| 参考模式 | 7.29 MiB（−12.5%） | 5.37 MiB（−36.6%） | **grz 好 26.3%** |
+
+GTZ 参考模式收益小得多的原因未深查（可能：比对更保守/编码更冗余/数据-参考
+build 差异）。GTZ 无参考横评全数据（同一 .bench 数据集）：wgs_aviti 12.16 MiB
+（grz 5.76，**grz 好 2.1×**——GTZ 2020 年版对 Element AVITI 新测序仪数据明显
+水土不服）、orf 5.50 MiB（grz 落后 12%）、atac_nextseq 1.99 MiB（grz 落后 9.3%）。
+GTZ 的历史价值在下游生态（STAR/hisat2/bwa 直读 .gtz，性能不减），随公司停运
+已不可得；genozip 源码版横评待补（构建缺口见 compressor 库 README）。
 
 ## 4. BAM 全文件 vs CRAM（22.71 GB BGZF，12.0 亿条记录，人源靶向数据）
 
@@ -87,19 +107,22 @@ VBlock 大小不增加峰值内存（16MB 与 4MB 实测同水位，参考主导
 
 **优势**
 1. 比率：对 gzip 1.6–2.5×；与 xz -9e/brotli -q11 同档但快 20×+；BAM 比 CRAM 小 21.8%。
-2. 参考差分是差异化能力：FASTQ+BAM 双格式、内置比对器零外部依赖、`-R` 自包含分发
-   （逻辑同 genozip `-e`/`-E`）、xxh3 摘要绑定防用错参考。GTZ 无 FASTQ 参考模式。
+2. 参考差分能力：FASTQ+BAM 双格式、内置比对器零外部依赖、`-R` 自包含分发
+   （逻辑同 genozip `-e`/`-E`）、xxh3 摘要绑定防用错参考。
 3. 审计链完整：md5 分发清单 + 解压自动对账 + 退出码 2；记录级无损验证。
 4. 工程：流式、全并行、解压低内存、格式自描述（codec/压缩器逐 section 记录）。
 
 **劣势（诚实记录）**
 1. 压缩慢：全候选评估 + ART 差分使 BAM 全文件 7h（CRAM 6.8min）。
 2. 参考模式内存：基因组索引 8–10 GB 且无磁盘缓存（每次压缩重建）。
-3. 无参考模式比率落后 GTZ 12–14%（质量编码未达 dualfqz/DOMQ 水平；
-   评估结论：列式 LZMA 已近 H0 下界 13–17%，bzip2 互补已收割，进一步收益需算术编码，成本高）。
+3. 无参考比率对 GTZ 数据相关：ORF/ATAC 落后 9–12%，mouse 持平（−1.7%），
+   wgs_aviti 反超 2.1×；参考模式 mouse 上领先 GTZ 26.3%（§3b）。
 4. 比对器 v1：无剪接、无 indel、二分查找慢、无索引缓存。
 5. `--paired` 暂不支持参考；paired 联合编码当前不敌独立压缩（15.84 vs 15.32 MB，待重估）。
 
-**vs genozip**：未实测（需在线激活）。官方宣称 2–5× better than gzip；
-grz 无参考实测 1.6–2.5×，同量级下限。genozip 功能面更广（BAM-assist/deep、
-DOMQ、co-compression、参考文件一等公民）。
+**vs genozip**：尚未实测。官方宣称 2–5× better than gzip；grz 无参考实测
+1.6–2.5×（对 gzip -6），同量级下限。源码构建已打通（gcc 16.2 + nasm，
+license stub 见内部 compressor 库），但压缩端 `zfile_compress_genozip_header`
+属未公开模块、产物缺文件头不可解压——横评需先补齐该函数（按公开 decompress
+端逆向）或走官方二进制激活绕过路线。genozip 功能面更广（BAM-assist/deep、
+DOMQ、co-compression、参考文件一等公民、参考二进制磁盘缓存）。
