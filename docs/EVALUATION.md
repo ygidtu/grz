@@ -268,3 +268,30 @@ genozip BAM+参考在样本与全文件上都比其无参考模式差（样本 +
 
 **持续优势区（保持并宣传）**：md5 审计链、流式低内存解压、纯 Rust 自主可控、
 新平台数据（wgs_aviti/atac_hiseq）对 GTZ 的 2.1-2.4×、BAM 对 CRAM 的 21.8%。
+
+### 9.3 战略定位：追什么、守什么（2026-12-09）
+
+**守（差异化优势，任何优化不得破坏，bench gate 回归保护）**：
+1. 审计链：md5 分发清单 + 解压自动对账 + verify（genozip/GTZ 无此分发审计能力）
+2. 内存控制：BAM 全文件 grz ~9GB vs genozip 106GB（genozip 用内存换比率/速度）
+3. 自主可控：纯 Rust、无 license/激活（genozip 需激活且 license 版本绑定——
+   本机实测 15.0.73/101 拒绝 2024 年 license；GTZ 公司已停运）
+4. 新平台数据领先：wgs_aviti/atac_hiseq 上比 GTZ 好 2.1-2.4×（2020 年代 codec
+   对新测序仪错误谱水土不服），比 genozip 好 10-16%
+
+**追（实测难堪差距，按 ROI 排序）**：
+- P0 速度（进行中）：BAM 全文件 7h → ~2.1h（ART 融合 + 自动 probe-then-fix +
+  16MB VBlock；full_v2 验证中）；默认线程 auto 再乘核数比
+- P1 参考模式比率（+31~39% vs genozip）：剪接感知比对 > indel 支持 >
+  错配/位置编码效率 > 索引磁盘缓存（缓存同时解决 16.6GB 内存中的索引占用：
+  mmap 化后 FASTQ+参考峰值可降到 ~4GB）
+- P2 靶向/重复数据无参考比率（amplicon +21.6%、orf +12.2%）：SEQ 重复建模
+  （homopolymer/串联重复，先量化）> 质量算术编码（成本高收益中，最后做）
+- P3 BAM 列 codec（+19.8% vs genozip 无参考）：TAGS 列式化+MD 推导删除
+  （估 2-4%）；注意 genozip 无参考(8.44)强于带参考(9.94)——其列 codec 不依赖
+  参考，grz 可评估"无参考增强档"正面对位
+- P4 功能完整性：paired+参考（ORF 主场景是 paired，当前直接报错）；paired
+  联合编码重估（当前不敌独立压缩）；VCF/SAM 横评覆盖
+
+**落地纪律**：每项优化以 `scripts/bench/ --gate` 四维回归（比率/时长/内存/
+完好性）验收，基线入库，回退即失败。
