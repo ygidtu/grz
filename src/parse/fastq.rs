@@ -822,6 +822,8 @@ impl FormatCodec for Fastq {
 /// SEQ 段的逐记录模式标志：0=字面（未对齐/对齐质量差），1=参考差分（位置+错配）。
 const SEQREF_LITERAL: u8 = 0;
 const SEQREF_REF: u8 = 1;
+/// split（剪接）参考差分，仅正链（v1；反向 split 未实现，编码端防御回退字面）
+const SEQREF_SPLIT: u8 = 2;
 
 #[inline]
 fn base_code(b: u8) -> Option<u8> {
@@ -838,15 +840,19 @@ fn base_code(b: u8) -> Option<u8> {
 /// 未对齐的读回退字面存储（记录级 flag 自描述）。
 ///
 /// 参考以 xxh3 摘要绑定容器头（复用 BAM ART 机制），解压必须提供同一参考
-/// （`--reference` 或 `--embed-reference` 内嵌）。
+/// （`-r` 外部参考或 `-R` 内嵌打包）。
 ///
 /// 逐记录 blob 格式：
 /// - `0` + 字面序列字节；
 /// - `1` + varint(contig) + varint(pos) + u8(rev) + varint(n_mm)
 ///   + n_mm × (varint(off) + u8(read 碱基))。
+/// - `2`（split/剪接，仅正链）+ varint(contig) + varint(pos) + varint(l1)
+///   + varint(intron) + varint(n_mm) + n_mm × (varint(off) + u8(read 碱基))。
 ///
 /// 解码规则（与 [`crate::aligner::Alignment`] 文档一致）：
-/// exp[i] = rev ? comp(ref[contig][pos + n - 1 - i]) : ref[contig][pos + i]，再按错配补丁替换。
+/// 单段：exp[i] = rev ? comp(ref[contig][pos + n - 1 - i]) : ref[contig][pos + i]；
+/// split：i < l1 时 exp[i] = ref[contig][pos + i]，i ≥ l1 时
+/// exp[i] = ref[contig][pos + intron + i]；再按错配补丁逐位替换。
 pub struct FastqWithRef {
     reference: Arc<Reference>,
     /// 压缩端：比对器（索引一次构建、记录间并行复用）；解压端为 None（还原只需参考）。
@@ -917,35 +923,83 @@ impl FastqWithRef {
                 seq[pos + j]
             };
         }
+        Self::patch_mismatches(&mut out, blob, &mut p, nmm)?;
+        Ok(out)
+    }
+
+    /// 解码单条 split（剪接）参考差分 blob（仅正链；严格校验同 [`Self::decode_ref_blob`]）。
+    fn decode_split_blob(&self, blob: &[u8], n: usize) -> GzResult<Vec<u8>> {
+        let mut p = 1usize;
+        let contig = varint::read_varint(blob, &mut p)? as usize;
+        let pos = varint::read_varint(blob, &mut p)?;
+        let l1 = varint::read_varint(blob, &mut p)? as usize;
+        let intron = varint::read_varint(blob, &mut p)?;
+        let nmm = varint::read_varint(blob, &mut p)?;
+        if contig >= self.reference.contigs.len() {
+            return Err(GzError::Codec(format!("参考 contig 越界: {contig}")));
+        }
+        let seq = &self.reference.contigs[contig].1;
+        // 越界：切点须在读长内；后段末参考坐标 = pos + intron + n - 1
+        if l1 > n || pos + intron + n as u64 > seq.len() as u64 {
+            return Err(GzError::Codec("split 差分位置越界（参考不匹配?）".into()));
+        }
+        let pos = pos as usize;
+        let intron = intron as usize;
+        let mut out = vec![0u8; n];
+        for (j, slot) in out.iter_mut().enumerate() {
+            *slot = seq[pos + if j < l1 { j } else { intron + j }];
+        }
+        Self::patch_mismatches(&mut out, blob, &mut p, nmm)?;
+        Ok(out)
+    }
+
+    /// 错配补丁 (off, base) 覆写进 out；严格校验（截断/偏移越界/尾部残留）。
+    /// 参考差分与 split 差分共用（blob 布局中 n_mm 之后的公共后缀）。
+    fn patch_mismatches(out: &mut [u8], blob: &[u8], p: &mut usize, nmm: u64) -> GzResult<()> {
         for _ in 0..nmm {
-            let off = varint::read_varint(blob, &mut p)?;
-            if p >= blob.len() {
+            let off = varint::read_varint(blob, p)?;
+            if *p >= blob.len() {
                 return Err(GzError::Codec("SEQ 参考差分被截断（缺错配碱基）".into()));
             }
-            let rb = blob[p];
-            p += 1;
-            if off as usize >= n {
+            let rb = blob[*p];
+            *p += 1;
+            if off as usize >= out.len() {
                 return Err(GzError::Codec("错配偏移越界".into()));
             }
             out[off as usize] = rb;
         }
-        if p != blob.len() {
+        if *p != blob.len() {
             return Err(GzError::Codec("SEQ 参考差分有多余尾部字节".into()));
         }
-        Ok(out)
+        Ok(())
     }
 }
 
 /// 单条记录的 SEQ 参考差分编码（比对失败/质量差 → 字面回退，无损不依赖对齐质量）。
 fn encode_seq_ref(rec: &FastqRecord, aligner: &Aligner, reference: &Reference) -> Vec<u8> {
     match aligner.align(&rec.seq, reference) {
-        // split（剪接）对齐：split blob 编码尚未落地（P1a stage 2）→ 字面回退
         Some(a) if a.split.is_none() => {
             let mut out = Vec::with_capacity(8 + a.mismatches.len() * 2);
             out.push(SEQREF_REF);
             varint::write_varint(&mut out, a.contig as u64);
             varint::write_varint(&mut out, a.pos);
             out.push(a.rev as u8);
+            varint::write_varint(&mut out, a.mismatches.len() as u64);
+            for &(off, b) in &a.mismatches {
+                varint::write_varint(&mut out, off as u64);
+                out.push(b);
+            }
+            out
+        }
+        // split（剪接）对齐；v1 仅正链——反向 split 出现即比对器缺陷，防御回退字面
+        Some(a) if !a.rev => {
+            let (l1, intron) = a.split.expect("split.is_none 已在前一臂过滤");
+            let mut out = Vec::with_capacity(12 + a.mismatches.len() * 2);
+            out.push(SEQREF_SPLIT);
+            varint::write_varint(&mut out, a.contig as u64);
+            varint::write_varint(&mut out, a.pos);
+            varint::write_varint(&mut out, l1 as u64);
+            varint::write_varint(&mut out, intron);
             varint::write_varint(&mut out, a.mismatches.len() as u64);
             for &(off, b) in &a.mismatches {
                 varint::write_varint(&mut out, off as u64);
@@ -1035,6 +1089,11 @@ impl FormatCodec for FastqWithRef {
                 }
                 SEQREF_REF => {
                     let decoded = self.decode_ref_blob(blob, n)?;
+                    debug_assert_eq!(decoded.len(), n);
+                    plain.extend_from_slice(&decoded);
+                }
+                SEQREF_SPLIT => {
+                    let decoded = self.decode_split_blob(blob, n)?;
                     debug_assert_eq!(decoded.len(), n);
                     plain.extend_from_slice(&decoded);
                 }
@@ -1205,6 +1264,88 @@ ABABABABABABABABABAB
         assert_eq!(blobs[3][0], 0, "r4 垃圾读应字面回退");
         // r5：单 N 读——N 被记为一条错配，其余碱基与参考一致 → 仍走参考差分（无损）
         assert_eq!(blobs[4][0], 1, "r5 单 N 读应对齐（N 记为错配）");
+    }
+
+    #[test]
+    fn fastq_with_ref_roundtrip_split() {
+        use crate::aligner::RefIndex;
+        let reference = synth_reference(); // ctg0 = 6000bp
+        let aligner = Arc::new(Aligner::new(RefIndex::build(&reference).unwrap()));
+        let fmt = FastqWithRef::with_aligner(reference.clone(), aligner);
+        let seq1 = &reference.contigs[0].1;
+        // 合成剪接读：ref[1000..1080] + ref[3080..3140]（内含子 2000bp）
+        let mut spliced: Vec<u8> = seq1[1000..1080].to_vec();
+        spliced.extend_from_slice(&seq1[3080..3140]);
+        let s: String = spliced.iter().map(|&b| b as char).collect();
+        let raw = format!("@r1\n{s}\n+\n{}\n", "I".repeat(140)).into_bytes();
+
+        let sections = fmt.to_sections(&raw).unwrap();
+        let back = fmt.from_sections(&sections).unwrap();
+        assert_eq!(back, raw, "split 参考差分端到端往返应字节级一致");
+
+        // 验证走了 split 差分而非字面回退
+        let seq_sec = sections.iter().find(|s| s.kind == fq_section::SEQ).unwrap();
+        let blobs = super::super::unpack_columns(&seq_sec.data).unwrap();
+        assert_eq!(blobs[0][0], 2, "剪接读应走 split 差分");
+        assert!(
+            blobs[0].len() < 30,
+            "split blob 应远小于字面 141B: {}",
+            blobs[0].len()
+        );
+    }
+
+    #[test]
+    fn fastq_with_ref_split_blob_strict() {
+        let reference = synth_reference(); // ctg0 = 6000bp
+        let fmt = FastqWithRef::new(reference.clone());
+        let seq1 = &reference.contigs[0].1;
+
+        // 合法 split blob：pos=1000, l1=80, intron=2000, n=140 → 重建 = 两段拼接
+        let mut blob = vec![2u8];
+        varint::write_varint(&mut blob, 0); // contig
+        varint::write_varint(&mut blob, 1000); // pos
+        varint::write_varint(&mut blob, 80); // l1
+        varint::write_varint(&mut blob, 2000); // intron
+        varint::write_varint(&mut blob, 0); // n_mm
+        let decoded = fmt.decode_split_blob(&blob, 140).unwrap();
+        let mut expect: Vec<u8> = seq1[1000..1080].to_vec();
+        expect.extend_from_slice(&seq1[3080..3140]);
+        assert_eq!(decoded, expect, "split 重建应与两段拼接一致");
+
+        // intron 越界（pos+intron+n > contig 长）→ 拒绝
+        let mut bad = blob.clone();
+        bad.truncate(1);
+        varint::write_varint(&mut bad, 0);
+        varint::write_varint(&mut bad, 5900);
+        varint::write_varint(&mut bad, 50);
+        varint::write_varint(&mut bad, 200); // 5900+200+60 > 6000
+        varint::write_varint(&mut bad, 0);
+        assert!(fmt.decode_split_blob(&bad, 60).is_err(), "intron 越界应拒绝");
+
+        // l1 > n → 拒绝
+        let mut bad2 = vec![2u8];
+        varint::write_varint(&mut bad2, 0);
+        varint::write_varint(&mut bad2, 1000);
+        varint::write_varint(&mut bad2, 200); // l1=200 > n=140
+        varint::write_varint(&mut bad2, 0);
+        varint::write_varint(&mut bad2, 0);
+        assert!(fmt.decode_split_blob(&bad2, 140).is_err(), "l1>n 应拒绝");
+
+        // 错配补丁：off 越界 → 拒绝
+        let mut bad3 = vec![2u8];
+        varint::write_varint(&mut bad3, 0);
+        varint::write_varint(&mut bad3, 1000);
+        varint::write_varint(&mut bad3, 80);
+        varint::write_varint(&mut bad3, 2000);
+        varint::write_varint(&mut bad3, 1); // n_mm=1
+        varint::write_varint(&mut bad3, 999); // off 越界
+        bad3.push(b'A');
+        assert!(fmt.decode_split_blob(&bad3, 140).is_err(), "错配偏移越界应拒绝");
+
+        // 尾部残留字节 → 拒绝
+        let mut bad4 = blob.clone();
+        bad4.push(0xFF);
+        assert!(fmt.decode_split_blob(&bad4, 140).is_err(), "尾部残留应拒绝");
     }
 
     #[test]
