@@ -6,6 +6,9 @@
 ## [Unreleased]
 
 ### Added
+- **FASTQ 参考比对存位置（`FastqWithRef`，`--reference` 对 FASTQ 生效）**：内置 minimizer 比对器（`src/aligner.rs`：K=20/W=8/步长4 规范 k-mer，排序数组索引 + 重复过滤；mm10 索引构建 38s/8.2GB），对齐成功的读 SEQ 段只存"参考位置 + 错配列表"，未对齐/含 indel/剪接的读记录级回退字面存储（flag 自描述；无损不依赖对齐质量，错配率阈值 max(2, n/4) 兜底）。参考以 xxh3 摘要绑定容器（复用 BAM ART 机制），解压需 `--reference` 或 `--embed-reference`。实测（md5 对账通过）：mouse RNA-seq × mm10 **8.47 → 5.37MB（−36.6%）**、比对率 80.3%；人 WGS × GRCh38.p14 5.76 → 5.39MB（−6.4%）。`--paired` + `--reference` 暂显式报错（此前静默忽略）。
+- **VBlock 默认自适应**：`--vblock-mb 0`（新默认）= 输入磁盘大小/128，钳制 [4, 64]MB——大 VBlock 给 LZMA/bzip2 更长上下文（BAM 实测 4→64MB 比率 −5%，64MB 为饱和点；NAME 4.5→1.17B/rec、QUAL 3.94→1.4B/rec），/128 保证并行度，4MB 下限保持小文件行为不变（零回归）。内存实测不随 VBlock 增大（峰值 RSS 不变）。
+- **BAM vs CRAM 全文件实测（22.71GB BGZF、12.0 亿条记录、GRCh38.p14 参考）**：**grz 10.85GB（18.13x） vs samtools 1.25 默认 CRAM 13.87GB——grz 小 21.8%**，解压内容 md5 对账逐字节无损。代价：压缩 7h/32 线程 vs CRAM 6.8min/16 线程，峰值内存 30GB vs 1GB。README 横评同步更新（grz auto 6.17MiB/20.79x 追平 xz -9e 量级；paired 联合编码暂不敌独立压缩，已诚实记录）。
 - **bzip2 压缩器（id 6，`--compressor bzip2`）**：BWT+Huffman 容器，与 LZMA 互补——实测质量/标签类列上更优（BAM QUAL −11.8%、TAGS −26.6%、CIGAR −25.5%；FASTQ QUAL +7~11%），SEQ/NAME 类仍由 LZMA 胜出；auto 候选集加入后按 section 各取最优。6 组 FASTQ 实测整体 +0.4~7.2%（amplicon +7.2% 最大），BAM 2M-reads 样本整体 −5.6%（19.40→18.31MB）。
 - **Monochar codec（id 4）**：全同字节 section（整段同一碱基/质量档，如全 N 序列、恒定 QUAL）用 2 字节表示，`pick` 时优先于 acgt2bit/fqz；BAM SEQ_PAD 恒 0 列实测直接压到 2 字节。
 

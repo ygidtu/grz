@@ -133,9 +133,12 @@ grz decompress sample.art.grz --reference ref.fa -o sample.bam   # 需同一参�
 grz verify sample.art.grz --reference ref.fa
 ```
 
-### 参考差分（ART）与 gpos
+### 参考差分编码（ART / FASTQ-REF）与 gpos
 - **gpos**：BAM 的 `POS/REFID/NEXT_POS` 列用 zigzag-varint 前向差分（相邻坐标差很小），显著压缩。
-- **ART**：提供 `--reference ref.fa` 时，**BAM/SAM** 的 `SEQ` 只存“与参考的错配 + 插入/软剪碱基”，解压时用参考重建。参考以 `xxh3` 摘要绑定到容器（**默认不内嵌参考本体**，避免容器膨胀），用错/缺参考会报错（退出码 2）。实测（读段取自参考的 20k×100bp）：BAM 3.01x → **3.28x**；SAM 6.69x → **38.6x**（SEQ 段压缩后 −99.7%），且原始字节级还原。
+- **ART（BAM/SAM）**：提供 `--reference ref.fa` 时，**BAM/SAM** 的 `SEQ` 只存“与参考的错配 + 插入/软剪碱基”，解压时用参考重建。参考以 `xxh3` 摘要绑定到容器（**默认不内嵌参考本体**，避免容器膨胀），用错/缺参考会报错（退出码 2）。实测（读段取自参考的 20k×100bp）：BAM 3.01x → **3.28x**；SAM 6.69x → **38.6x**（SEQ 段压缩后 −99.7%），且原始字节级还原。
+- **FASTQ 参考比对存位置（`FastqWithRef`）**：同一 `--reference` 对 FASTQ 生效——内置 minimizer 比对器（K=20/W=8/步长4，排序数组索引 + 重复过滤；mm10 索引 38s/8.2GB）把 reads 对齐到参考，对齐成功的读 `SEQ` 段只存"位置 + 错配列表"，未对齐/含 indel/剪接的读记录级回退字面存储（flag 自描述，无损不依赖对齐质量）。解压同样需 `--reference`（或 `--embed-reference`）。实测（单端，md5 对账通过）：
+  - mouse RNA-seq × mm10：**8.47 → 5.37 MB（−36.6%）**，SEQ 段 payload −50%（比对率 80.3%，剪接读 v1 不支持、以高错配字面/差分兜底）；
+  - 人 WGS × GRCh38.p14：5.76 → 5.39 MB（−6.4%，WGS 读间冗余本就被 LZMA 吃透，参考增量小）。
 - **内嵌参考（`--embed-reference`）**：`grz compress x.bam --reference ref.fa --embed-reference` 会把参考 FASTA（zstd 压缩）打包进 `.grz`，之后 `grz decompress x.bam.grz` **无需再指定 `--reference`**（自包含，便于分发）。代价是容器增大（约参考的 zstd 体积）；默认不内嵌以节省空间。
 
 ### md5 分发清单（`.grz.md5`）
@@ -209,8 +212,8 @@ let back = pbwt::decode_pbwt(&enc);                // 还原矩阵
 | brotli | -q 11（强） | 6.30 | 20.35x |
 | xz | -6 | 6.75 | 18.99x |
 | xz | -9e（强） | **5.75** | **22.27x** |
-| **grz** | auto | 9.08 | 14.11x |
-| **grz** | --fast | 9.11 | 14.08x |
+| **grz** | auto | 6.17 | 20.79x |
+| **grz** | --fast | 6.29 | 20.36x |
 | **GTZ 3.0**（Genetalks，已停运） | 默认 | **5.50** | **23.31x** |
 
 ### 双端对比（R1+R2 各 40 万条，明文合计 268,800,000 字节）
@@ -218,16 +221,27 @@ let back = pbwt::decode_pbwt(&enc);                // 还原矩阵
 | 工具 | 方式 | 体积 (MiB) | 压缩率 |
 |------|------|----------:|---------:|
 | **GTZ 3.0** | R1/R2 各自独立（不支持联合） | **13.46** | **19.05x** |
-| **grz** | `--paired` 联合编码（名字引用+序列重叠） | 18.79 | 14.28x |
-| grz | R1/R2 各自独立 | 21.81 | 12.32x |
+| **grz** | R1/R2 各自独立 | 15.32 | 16.73x |
+| grz | `--paired` 联合编码（名字引用+序列重叠） | 15.84 | 16.20x |
 
 ### 结论（诚实记录）
 
-- **本数据（ORF 靶向、高度重复）上 `xz -9e` 优于 grz 单端约 1.6×**：LZMA 大窗口恰好吃透这种重复。但代价是压缩慢约 20–25×（xz -9e 约 40–60s vs grz 2.4s/32 线程），解压也慢数倍；grz 另有流式、md5 清单、双端联合等工程能力。
-- **GTZ 仍是比率冠军**（单端 23.3x、双端 19.1x），其 dualfqz 质量编码与序列编码强于本项目现有 codec——这是 `grz` 已知的最大差距，也是后续质量编解码（fqz 系）优化的目标。
-- **genozip 官方宣称 2–5x better than gzip**（GitHub README/作者 seqanswers 回复/ABACBS 报告）；本数据上 grz 对 gzip -6 为 1.26×，低于其宣称区间下限，但 genozip 未实测、宣称数据集未知，仅供参考。
-- 对 gzip 的优势是真实存在的（1.26×）；对极限比率场景，当前建议是"grz + xz 双轨"：热数据用 grz（快、带审计），冷归档可加一道 xz -9e。
+- **grz auto 已追平 xz -9e 的量级**：6.17 vs 5.75 MiB（差 7.3%），而压缩快约 20×（8.8s/32 线程 vs 188s 单线程）、解压快一个数量级。极限比率冷归档仍可选 xz -9e，但日常场景 grz 已够用。
+- **GTZ 3.0 仍是无参考模式的比率冠军**（单端 23.3x、双端 19.05x；grz 落后 12–14%），其 dualfqz 质量编码强于本项目现有 codec。但注意：在**可给出参考**的数据上，grz 的参考差分模式大幅反超任何无参考工具（见下节，mouse RNA-seq −36.6%）。
+- **本数据上 `--paired` 联合编码暂不敌 R1/R2 各自独立**（15.84 vs 15.32 MiB）：bzip2/LZMA 列式压缩变强后，联合编码的 mate 窗口开销不再划算——联合编码路径待重新评估。
+- **genozip 官方宣称 2–5x better than gzip**（GitHub README/作者 seqanswers 回复/ABACBS 报告）；本数据上 grz 对 gzip -6 为 1.85×（20.79x vs 11.24x），在其宣称区间内。
 - 复现命令与各档位见仓库 `scripts/`（待补充）与上表档位列。
+
+### BAM vs CRAM（全文件实测，2026-12）
+
+样本：SRX25620975.bam（22.71 GB BGZF，12 亿条记录，人源靶向数据；参考 GRCh38.p14/GENCODE v49）。
+
+| 工具 | 档位 | 体积 | vs 原 BAM | 压缩耗时 | 峰值内存 |
+|------|------|-----:|----------:|---------:|---------:|
+| samtools 1.25 | `view -C`（默认 CRAM） | 13.87 GB | 1.64x | 6:48（16 线程） | 1.0 GB |
+| **grz** | auto + `--reference`（ART 差分 + 64MB 自适应 VBlock） | **10.85 GB** | **2.09x** | 7:01（32 线程） | 30 GB |
+
+**grz 比 CRAM 小 21.8%**，解压经内容 md5 自动对账（逐字节无损）。代价：压缩慢 ~60×、内存高 ~30×（CRAM 是流式轻量管线；grz 做全候选压缩评估 + 12 亿条记录的 ART 差分）。速度敏感场景 CRAM 仍是合理选择；归档/分发场景 grz 比率显著更优。
 
 ## 测试与数据
 ```bash
