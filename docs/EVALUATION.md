@@ -224,9 +224,10 @@ genozip BAM+参考在样本与全文件上都比其无参考模式差（样本 +
 - **grz 并不比 genozip 好**，全文件 BAM 也是：genozip 无参考 8.44 GiB
   < grz（带参考）10.11 GiB < CRAM 12.92 GiB。参考模式落后 23–28%，
   BAM 落后 16.5%（全文件口径），无参考 FASTQ 互有胜负（2/6 胜）。
-- grz 的差异化在：纯 Rust 自主可控、md5 审计链、流式低内存解压
-  （genozip 全 BAM 峰值 106GB）、wgs_aviti/atac_hiseq 类数据反超、
-  BAM 比 CRAM 小 21.8%（但 genozip 比两者都小）。
+- grz 的差异化在：纯 Rust 自主可控、md5 审计链（口径与勘误见 §8.5——
+  genozip 容器内亦有 MD5+VB 级校验，grz 独有仅 sidecar 信任锚分离）、
+  流式低内存解压（genozip 全 BAM 峰值 106GB）、wgs_aviti/atac_hiseq
+  类数据反超、BAM 比 CRAM 小 21.8%（但 genozip 比两者都小）。
 - genozip 是更强的现成标杆；grz 的价值主张不是"全面超越 genozip"，
   而是自主可控 + 特定场景优势 + 审计/工程能力 + 内存可控。
 - grz 改进优先级（由实测差距驱动）：① **压缩速度**（BAM 全文件 7h vs
@@ -234,6 +235,39 @@ genozip BAM+参考在样本与全文件上都比其无参考模式差（样本 +
   ② 比对器剪接/indel 支持 + 参考差分编码效率（追 genozip 参考模式
   23–28%）；③ BAM 列 codec（追 genozip 无参考 BAM 16.5%）；
   ④ 索引磁盘缓存。
+
+### 8.5 md5 完好性口径实测与勘误（2026-12-09，源码+实证）
+
+**问题**：genozip/GTZ 能否压缩-解压后保持文件 md5 不变？（此前 §9.3
+"genozip/GTZ 无分发审计能力"的表述有误，此处勘误并给证据。）
+
+**源码证据（genozip v15.0.101 `src/digest.c`）**：容器默认存原文件
+**累积 MD5**（`IS_MD5` 默认真）+ **per-VBlock 累积 digest**（写入
+SectionHeaderVbHeader）；解压时 `digest_piz_verify_one_vb` 逐 VB 校验
+（定位损坏位置）+ `digest_piz_verify_one_txt_file` 全文件校验；不一致 →
+`WARN "File integrity error"` + 非零退出（`genozip.c:265`）。BAM 的
+digest 口径注明 "excluding-header"。GTZ：`--verify/--no-verify` 选项存在
+（help 标注 experiment、BAM limited）。
+
+**实证（rep.bam 78 万条 / atac_hiseq 2 万条 FASTQ，本轮实测）**：
+
+| 工具 | FASTQ 文件级 md5 | BAM 文件级 md5 | BAM 记录流 md5（samtools view） |
+|---|---|---|---|
+| genozip 15.0.11 | **不变 ✓** | 变（f77e84→8fc104，+3.5% 尺寸） | **一致 ✓** |
+| GTZ 3.0 | **不变 ✓** | 变（f77e84→f4f1b3） | **一致 ✓** |
+| grz | **不变 ✓** | 变（f77e84→d4690e） | **一致 ✓** |
+
+**结论**：
+1. FASTQ：三家都保持文件级 md5 不变（字节级无损）。
+2. BAM：**三家都保持不了文件级 md5**——BGZF 重 framing（块边界/压缩档/
+   元数据）是普遍现象，非任何一家缺陷；记录流 md5 三家全一致。
+   "BAM 文件 md5 不变"在语义上就不是正确的不变量，记录流一致性才是。
+   bench 的 BAM 完好性协议（记录流级）因此是对的。
+3. 内置校验能力：genozip 有容器内 MD5 + VB 级自动校验（比 grz 粒度细）；
+   grz 的差异仅 sidecar 信任锚分离 + 独立 verify 子命令。原"独有审计链"
+   说法收敛为这一点。
+4. 附带发现：GTZ 3.0 压缩 rep.bam（--ref）退出码 139（segfault），
+   但产物完好可解压（记录流一致）——GTZ 已停运，产物可用性优先于崩溃。
 
 ## 9. 分格式差距总结与提升路线（2026-12-09，全部实测口径）
 
@@ -286,7 +320,13 @@ genozip BAM+参考在样本与全文件上都比其无参考模式差（样本 +
 ### 9.3 战略定位：追什么、守什么（2026-12-09）
 
 **守（差异化优势，任何优化不得破坏，bench gate 回归保护）**：
-1. 审计链：md5 分发清单 + 解压自动对账 + verify（genozip/GTZ 无此分发审计能力）
+1. 审计链：md5 分发清单 + 解压自动对账 + verify + sidecar 信任锚分离
+   （**勘误 2026-12-09**：原表述"genozip/GTZ 无此分发审计能力"有误——
+   genozip 源码（digest.c）实证其容器默认存原文件累积 MD5 + per-VBlock
+   累积 digest，解压自动逐级校验、失败报错退出，粒度比 grz 更细；GTZ 有
+   --verify（实验性，BAM）。grz 的真实独有差异仅：sidecar .grz.md5 与
+   容器分离分发（信任锚不随容器一起被替换）+ 独立 verify 子命令。
+   详见 §8.5 实测）
 2. 内存控制：BAM 全文件 grz ~9GB vs genozip 106GB（genozip 用内存换比率/速度）
 3. 自主可控：纯 Rust、无 license/激活（genozip 需激活且 license 版本绑定——
    本机实测 15.0.73/101 拒绝 2024 年 license；GTZ 公司已停运）
