@@ -68,18 +68,21 @@ build 差异）。GTZ 无参考横评全数据（同一 .bench 数据集）：wg
 GTZ 的历史价值在下游生态（STAR/hisat2/bwa 直读 .gtz，性能不减），随公司停运
 已不可得；genozip 源码版横评待补（构建缺口见 compressor 库 README）。
 
-## 4. BAM 全文件 vs CRAM（22.71 GB BGZF，12.0 亿条记录，人源靶向数据）
+## 4. BAM 全文件三方对比（22.71 GB BGZF，12.0 亿条记录，人源靶向数据）
 
-| 工具 | 体积 | vs 原 BAM | 耗时 | 峰值内存 |
-|---|---:|---:|---|---:|
-| 原 BAM (BGZF -6) | 22.71 GB | 1x | — | — |
-| samtools 1.25 `view -C`（默认 CRAM） | 13.87 GB | 1.64x | 6:48（16t） | 1.0 GB |
-| **grz**（ART 差分 + 64MB VBlock 档） | **10.85 GB** | **2.09x** | 7:01（32t） | 30.2 GB* |
+| 工具 | 模式 | 体积 | vs 原 BAM | 压缩耗时 | 峰值内存 |
+|---|---|---:|---:|---|---:|
+| **genozip 15.0.11** | 无参考 | **8.44 GiB** | **2.51x** | **4:30**（另 ~2:00 自检验证） | 106 GB |
+| grz | ART 参考差分 + 64MB VBlock | 10.11 GiB | 2.09x | 7:01（32t） | 30 GB* |
+| samtools 1.25 | 默认 CRAM（参考） | 12.92 GiB | 1.64x | 6:48（16t） | 1.0 GB |
 
-\* 内存已修复：流式参考加载 + VBlock 上限 16MB 后 **~9 GB**（比率让 ~1.5%）。
-grz 比 CRAM 小 **21.8%**；无损经内容 md5 对账 + 记录数与 `samtools view -c`
-一致双重验证。代价：压缩慢 ~60×、内存高 ~9×。速度/内存敏感选 CRAM，
-归档/分发选 grz。
+\* grz 内存已修复至 ~9 GB（16MB VBlock 档，比率让 ~1.5%）。
+
+**genozip 无参考 BAM 全场最优**：比 grz（带参考）小 16.5%、比 CRAM 小 34.7%，
+且快 93×（vs grz）、自带无损自检。grz 对 CRAM 的 −21.8% 优势成立，但
+genozip 两者都赢。grz 全文件跑批含 12 亿条 ART 差分（每条记录逐条构建
+期望碱基向量）——速度是 grz 当前最大短板；genozip BAM+参考模式全文件
+补测中（样本上该模式反而更差）。
 
 ## 5. 内存概览（峰值 RSS，32 线程）
 
@@ -167,17 +170,22 @@ wgs_aviti/atac_hiseq 上崩溃性落后（新平台水土不服）。
 
 样本上 genozip 无参考 BAM 最好——比 CRAM 好 14%、比 grz 好 15%。
 奇怪点：genozip BAM+参考反而比无参考差 11%（其 BAM 参考模式对本数据
-（48% unmapped）不划算，原样记录）。全文件（22.71GB）genozip 跑批中，
-结果出来后补录（grz 全文件 10.11 GiB / CRAM 12.92 GiB 已在 §4）。
+（48% unmapped）不划算，原样记录）。**全文件（22.71GB）定论见 §4：
+genozip 无参考 8.44 GiB 全场最优**（grz 10.11 / CRAM 12.92），且压缩
+仅 4:30、自带无损自检；genozip BAM+参考全文件补测中。
 
 ### 8.4 结论（对"比 genozip 好"说法的诚实校准）
 
-- **grz 并不比 genozip 好**：参考模式落后 23–28%，BAM 样本落后 15%，
-  无参考 FASTQ 互有胜负（2/6 胜）。grz 的差异化在：纯 Rust 自主可控、
-  md5 审计链、流式低内存解压、wgs_aviti/atac_hiseq 类数据反超、
-  BAM 全文件比 CRAM 好 21.8%（genozip 全文件待测）。
+- **grz 并不比 genozip 好**，全文件 BAM 也是：genozip 无参考 8.44 GiB
+  < grz（带参考）10.11 GiB < CRAM 12.92 GiB。参考模式落后 23–28%，
+  BAM 落后 16.5%（全文件口径），无参考 FASTQ 互有胜负（2/6 胜）。
+- grz 的差异化在：纯 Rust 自主可控、md5 审计链、流式低内存解压
+  （genozip 全 BAM 峰值 106GB）、wgs_aviti/atac_hiseq 类数据反超、
+  BAM 比 CRAM 小 21.8%（但 genozip 比两者都小）。
 - genozip 是更强的现成标杆；grz 的价值主张不是"全面超越 genozip"，
-  而是自主可控 + 特定场景优势 + 审计/工程能力。
-- grz 改进优先级（由实测差距驱动）：① 比对器剪接/indel 支持 +
-  参考差分编码效率（追 genozip 参考模式）；② BAM 列 codec（追 genozip
-  无参考 BAM）；③ 索引磁盘缓存。
+  而是自主可控 + 特定场景优势 + 审计/工程能力 + 内存可控。
+- grz 改进优先级（由实测差距驱动）：① **压缩速度**（BAM 全文件 7h vs
+  genozip 4.5min——ART 逐记录期望向量 + 全候选评估是瓶颈）；
+  ② 比对器剪接/indel 支持 + 参考差分编码效率（追 genozip 参考模式
+  23–28%）；③ BAM 列 codec（追 genozip 无参考 BAM 16.5%）；
+  ④ 索引磁盘缓存。
