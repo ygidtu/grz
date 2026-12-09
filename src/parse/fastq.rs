@@ -5,8 +5,12 @@
 //! - 要求 seq 与 qual 等长；`+` 行内容被忽略（仅校验存在）。
 //! - 序列化时输出规范化的 4 行并以 `\n` 结尾，因此对“规范 FASTQ”可字节级往返。
 use super::{fq_section, FormatCodec, SectionData};
+use crate::aligner::{Aligner, RefIndex};
 use crate::error::{GzError, GzResult};
+use crate::reference::Reference;
 use crate::varint;
+use rayon::prelude::*;
+use std::sync::Arc;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FastqRecord {
@@ -813,6 +817,237 @@ impl FormatCodec for Fastq {
     }
 }
 
+// ------------------------- FASTQ 参考差分编码（参考比对存位置） -------------------------
+
+/// SEQ 段的逐记录模式标志：0=字面（未对齐/对齐质量差），1=参考差分（位置+错配）。
+const SEQREF_LITERAL: u8 = 0;
+const SEQREF_REF: u8 = 1;
+
+#[inline]
+fn base_code(b: u8) -> Option<u8> {
+    match b {
+        b'A' | b'a' => Some(0),
+        b'C' | b'c' => Some(1),
+        b'G' | b'g' => Some(2),
+        b'T' | b't' => Some(3),
+        _ => None,
+    }
+}
+
+/// FASTQ 参考差分 codec：对齐到参考的读在 SEQ 段只存"参考位置 + 错配列表"，
+/// 未对齐的读回退字面存储（记录级 flag 自描述）。
+///
+/// 参考以 xxh3 摘要绑定容器头（复用 BAM ART 机制），解压必须提供同一参考
+/// （`--reference` 或 `--embed-reference` 内嵌）。
+///
+/// 逐记录 blob 格式：
+/// - `0` + 字面序列字节；
+/// - `1` + varint(contig) + varint(pos) + u8(rev) + varint(n_mm)
+///   + n_mm × (varint(off) + u8(read 碱基))。
+///
+/// 解码规则（与 [`crate::aligner::Alignment`] 文档一致）：
+/// exp[i] = rev ? comp(ref[contig][pos + n - 1 - i]) : ref[contig][pos + i]，再按错配补丁替换。
+pub struct FastqWithRef {
+    reference: Arc<Reference>,
+    /// 压缩端：比对器（索引一次构建、记录间并行复用）；解压端为 None（还原只需参考）。
+    aligner: Option<Arc<Aligner>>,
+}
+
+impl FastqWithRef {
+    /// 压缩端：构建 minimizer 索引（一次性成本；基因组级参考约分钟级，
+    /// 磁盘缓存列为后续优化）。
+    pub fn for_compress(reference: Arc<Reference>) -> GzResult<FastqWithRef> {
+        let index = RefIndex::build(&reference)?;
+        Ok(FastqWithRef {
+            reference,
+            aligner: Some(Arc::new(Aligner::new(index))),
+        })
+    }
+
+    /// 压缩端（共享比对器）：paired 双端/多文件复用同一索引。
+    pub fn with_aligner(reference: Arc<Reference>, aligner: Arc<Aligner>) -> FastqWithRef {
+        FastqWithRef {
+            reference,
+            aligner: Some(aligner),
+        }
+    }
+
+    /// 解压端：只需参考（重建期望碱基），不建索引。
+    pub fn new(reference: Arc<Reference>) -> FastqWithRef {
+        FastqWithRef {
+            reference,
+            aligner: None,
+        }
+    }
+
+    /// 解码单条参考差分 blob（严格校验：截断/越界/尾部残留 → 错误）。
+    fn decode_ref_blob(&self, blob: &[u8], n: usize) -> GzResult<Vec<u8>> {
+        let mut p = 1usize;
+        let contig = varint::read_varint(blob, &mut p)? as usize;
+        let pos = varint::read_varint(blob, &mut p)?;
+        if p >= blob.len() {
+            return Err(GzError::Codec("SEQ 参考差分被截断（缺取向标志）".into()));
+        }
+        let rev = blob[p] != 0;
+        p += 1;
+        let nmm = varint::read_varint(blob, &mut p)?;
+        if contig >= self.reference.contigs.len() {
+            return Err(GzError::Codec(format!("参考 contig 越界: {contig}")));
+        }
+        let seq = &self.reference.contigs[contig].1;
+        if pos + n as u64 > seq.len() as u64 {
+            return Err(GzError::Codec("参考差分位置越界（参考不匹配?）".into()));
+        }
+        let pos = pos as usize;
+        let mut out = vec![0u8; n];
+        for (j, slot) in out.iter_mut().enumerate() {
+            *slot = if rev {
+                // 参考 N 位点在编码端必被记为错配、随后被补丁覆盖，占位值不影响结果
+                match base_code(seq[pos + n - 1 - j]) {
+                    Some(c) => b"TGCA"[c as usize],
+                    None => b'N',
+                }
+            } else {
+                seq[pos + j]
+            };
+        }
+        for _ in 0..nmm {
+            let off = varint::read_varint(blob, &mut p)?;
+            if p >= blob.len() {
+                return Err(GzError::Codec("SEQ 参考差分被截断（缺错配碱基）".into()));
+            }
+            let rb = blob[p];
+            p += 1;
+            if off as usize >= n {
+                return Err(GzError::Codec("错配偏移越界".into()));
+            }
+            out[off as usize] = rb;
+        }
+        if p != blob.len() {
+            return Err(GzError::Codec("SEQ 参考差分有多余尾部字节".into()));
+        }
+        Ok(out)
+    }
+}
+
+/// 单条记录的 SEQ 参考差分编码（比对失败/质量差 → 字面回退，无损不依赖对齐质量）。
+fn encode_seq_ref(rec: &FastqRecord, aligner: &Aligner, reference: &Reference) -> Vec<u8> {
+    match aligner.align(&rec.seq, reference) {
+        Some(a) => {
+            let mut out = Vec::with_capacity(8 + a.mismatches.len() * 2);
+            out.push(SEQREF_REF);
+            varint::write_varint(&mut out, a.contig as u64);
+            varint::write_varint(&mut out, a.pos);
+            out.push(a.rev as u8);
+            varint::write_varint(&mut out, a.mismatches.len() as u64);
+            for &(off, b) in &a.mismatches {
+                varint::write_varint(&mut out, off as u64);
+                out.push(b);
+            }
+            out
+        }
+        None => {
+            let mut out = Vec::with_capacity(rec.seq.len() + 1);
+            out.push(SEQREF_LITERAL);
+            out.extend_from_slice(&rec.seq);
+            out
+        }
+    }
+}
+
+impl FormatCodec for FastqWithRef {
+    fn format_id(&self) -> u8 {
+        crate::container::FORMAT_FASTQ
+    }
+    fn name(&self) -> &'static str {
+        "FASTQ(REF)"
+    }
+
+    fn scan_vblock(
+        &self,
+        buf: &[u8],
+        max_bytes: usize,
+        final_chunk: bool,
+    ) -> GzResult<super::VblockSpan> {
+        Fastq.scan_vblock(buf, max_bytes, final_chunk)
+    }
+
+    fn to_sections(&self, raw: &[u8]) -> GzResult<Vec<SectionData>> {
+        let aligner = self.aligner.as_ref().ok_or_else(|| {
+            GzError::Codec("FastqWithRef 压缩端缺少比对器".into())
+        })?;
+        let records = Fastq::parse_records(raw)?;
+        let mut sections = Fastq::sections_from(&records);
+        // 记录间独立 → 并行比对（rayon 嵌套安全；collect 保序保证确定性）
+        let blobs: Vec<Vec<u8>> = records
+            .par_iter()
+            .map(|r| encode_seq_ref(r, aligner, &self.reference))
+            .collect();
+        let refs: Vec<&[u8]> = blobs.iter().map(|v| v.as_slice()).collect();
+        for s in sections.iter_mut() {
+            if s.kind == fq_section::SEQ {
+                s.data = super::pack_columns(&refs);
+            }
+        }
+        Ok(sections)
+    }
+
+    fn from_sections(&self, sections: &[SectionData]) -> GzResult<Vec<u8>> {
+        let get = |kind: u8| -> &[u8] {
+            sections
+                .iter()
+                .find(|s| s.kind == kind)
+                .map(|s| s.data.as_slice())
+                .unwrap_or(&[])
+        };
+        let seq_lens = varint::unpack_lengths(get(fq_section::SEQ_LEN))?;
+        let blobs = super::unpack_columns(get(fq_section::SEQ))?;
+        if blobs.len() != seq_lens.len() {
+            return Err(GzError::Codec(format!(
+                "SEQ 参考差分列数不符: {} vs 长度列 {}",
+                blobs.len(),
+                seq_lens.len()
+            )));
+        }
+        let mut plain = Vec::new();
+        for (i, blob) in blobs.iter().enumerate() {
+            let n = seq_lens[i];
+            if blob.is_empty() {
+                return Err(GzError::Codec("SEQ 参考差分数据为空".into()));
+            }
+            match blob[0] {
+                SEQREF_LITERAL => {
+                    if blob.len() - 1 != n {
+                        return Err(GzError::Codec(format!(
+                            "字面序列长度不符: {} vs {}",
+                            blob.len() - 1,
+                            n
+                        )));
+                    }
+                    plain.extend_from_slice(&blob[1..]);
+                }
+                SEQREF_REF => {
+                    let decoded = self.decode_ref_blob(blob, n)?;
+                    debug_assert_eq!(decoded.len(), n);
+                    plain.extend_from_slice(&decoded);
+                }
+                other => {
+                    return Err(GzError::Codec(format!(
+                        "SEQ 参考差分非法标志 {other}"
+                    )));
+                }
+            }
+        }
+        // 换回解码后的 SEQ，复用 Fastq 的全量校验与序列化
+        let mut secs = sections.to_vec();
+        if let Some(s) = secs.iter_mut().find(|s| s.kind == fq_section::SEQ) {
+            s.data = plain;
+        }
+        let records = Fastq::records_from(&secs)?;
+        Ok(Fastq::serialize(&records))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -892,5 +1127,96 @@ ABABABABABABABABABAB
             back.iter().map(|r| r.name.clone()).collect::<Vec<_>>(),
             recs.iter().map(|r| r.name.clone()).collect::<Vec<_>>()
         );
+    }
+
+    /// 合成参考（确定性 xorshift）
+    fn synth_reference() -> Arc<Reference> {
+        let mut x = 0x12345678u64;
+        let mut next = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let mut fasta = String::new();
+        for (ci, len) in [(0usize, 6000usize), (1, 4000)] {
+            let _ = ci;
+            fasta.push_str(&format!(">ctg{len}\n"));
+            for _ in 0..len {
+                fasta.push(b"ACGT"[(next() % 4) as usize] as char);
+            }
+            fasta.push('\n');
+        }
+        Arc::new(Reference::from_fasta(fasta.as_bytes()).unwrap())
+    }
+
+    #[test]
+    fn fastq_with_ref_roundtrip_mixed() {
+        use crate::aligner::RefIndex;
+        let reference = synth_reference();
+        let aligner = Arc::new(Aligner::new(RefIndex::build(&reference).unwrap()));
+        let fmt = FastqWithRef::with_aligner(reference.clone(), aligner);
+
+        let seq1 = &reference.contigs[0].1;
+        let seq2 = &reference.contigs[1].1;
+        let mut raw = String::new();
+        // 1) 完美对齐（ctg0）
+        let perfect: String = seq1[100..250].iter().map(|&b| b as char).collect();
+        raw.push_str(&format!("@r1\n{perfect}\n+\n{}\n", "I".repeat(150)));
+        // 2) 带 2 个 SNP
+        let mut snp = perfect.clone();
+        let i = snp.as_bytes().iter().position(|&b| b == b'A').unwrap();
+        snp.replace_range(i..i + 1, "C");
+        let j = snp.as_bytes().iter().rposition(|&b| b == b'A').unwrap();
+        snp.replace_range(j..j + 1, "T");
+        raw.push_str(&format!("@r2\n{snp}\n+\n{}\n", "I".repeat(150)));
+        // 3) 反向互补（ctg1）
+        let rc: String = seq2[500..650]
+            .iter()
+            .rev()
+            .map(|&b| b"TGCA"[match b { b'A' => 0, b'C' => 1, b'G' => 2, _ => 3 } as usize] as char)
+            .collect();
+        raw.push_str(&format!("@r3\n{rc}\n+\n{}\n", "I".repeat(150)));
+        // 4) 垃圾读（字面回退）
+        raw.push_str(&format!("@r4\n{}\n+\n{}\n", "N".repeat(150), "!".repeat(150)));
+        // 5) 含 N 的读（字面回退）
+        let mut with_n = seq1[1000..1100].iter().map(|&b| b as char).collect::<String>();
+        with_n.replace_range(50..51, "N");
+        raw.push_str(&format!("@r5\n{with_n}\n+\n{}\n", "I".repeat(100)));
+
+        let raw_bytes = raw.into_bytes();
+        let sections = fmt.to_sections(&raw_bytes).unwrap();
+        let back = fmt.from_sections(&sections).unwrap();
+        assert_eq!(back, raw_bytes, "参考差分端到端往返应字节级一致");
+
+        // 验证 SEQ 段确实走了参考差分（r1/r2/r3 的 blob 应远小于字面 150B）
+        let seq_sec = sections.iter().find(|s| s.kind == fq_section::SEQ).unwrap();
+        let blobs = super::super::unpack_columns(&seq_sec.data).unwrap();
+        assert_eq!(blobs.len(), 5);
+        assert_eq!(blobs[0][0], 1, "r1 应走参考差分");
+        assert!(blobs[0].len() < 20, "完美对齐 blob 应很小: {}", blobs[0].len());
+        assert_eq!(blobs[3][0], 0, "r4 垃圾读应字面回退");
+        // r5：单 N 读——N 被记为一条错配，其余碱基与参考一致 → 仍走参考差分（无损）
+        assert_eq!(blobs[4][0], 1, "r5 单 N 读应对齐（N 记为错配）");
+    }
+
+    #[test]
+    fn fastq_with_ref_decode_rejects_corruption() {
+        use crate::aligner::RefIndex;
+        let reference = synth_reference();
+        let aligner = Arc::new(Aligner::new(RefIndex::build(&reference).unwrap()));
+        let fmt = FastqWithRef::with_aligner(reference.clone(), aligner);
+        let seq1 = &reference.contigs[0].1;
+        let read: String = seq1[100..200].iter().map(|&b| b as char).collect();
+        let raw = format!("@r1\n{read}\n+\n{}\n", "I".repeat(100)).into_bytes();
+        let mut sections = fmt.to_sections(&raw).unwrap();
+        // 篡改 REF blob 的 pos → 应报错而非静默错还原
+        let seq_idx = sections.iter().position(|s| s.kind == fq_section::SEQ).unwrap();
+        // pack_columns 布局：varint(count) + varint(len_i)* + data；篡改第一个 blob 内部字节
+        // 简化：直接改 SEQ_LEN 段制造不一致
+        let len_idx = sections.iter().position(|s| s.kind == fq_section::SEQ_LEN).unwrap();
+        sections[len_idx].data[0] ^= 0xFF;
+        assert!(fmt.from_sections(&sections).is_err());
+        let _ = seq_idx;
     }
 }

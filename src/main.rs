@@ -71,7 +71,7 @@ struct CompressArgs {
     /// 不生成 .grz.md5 分发清单（默认生成：记录 .grz 与内容物的 md5）
     #[arg(long)]
     no_md5: bool,
-    /// 参考基因组 FASTA（BAM/SAM 启用 ART 差分编码）
+    /// 参考基因组 FASTA（BAM/SAM 启用 ART 差分编码；FASTQ 启用参考比对存位置）
     #[arg(long)]
     reference: Option<PathBuf>,
     /// 把参考（zstd 压缩后的 FASTA）内嵌进 .grz；解压时无需再指定 --reference（需配合 --reference）
@@ -110,7 +110,7 @@ struct DecompressArgs {
 #[derive(clap::Args)]
 struct VerifyArgs {
     input: PathBuf,
-    /// 参考基因组 FASTA（校验 ART 差分编码的 BAM 时必需）
+    /// 参考基因组 FASTA（校验参考差分编码的 BAM/FASTQ 时必需）
     #[arg(long)]
     reference: Option<PathBuf>,
 }
@@ -211,7 +211,8 @@ fn open_write(path: &Path, force: bool) -> GzResult<Box<dyn Write>> {
     Ok(Box::new(BufWriter::with_capacity(1 << 20, f)))
 }
 
-/// 依据扩展名或 --format 选择解析器与输入解码方式。reference 存在时 BAM 使用 ART 差分编解码器。
+/// 依据扩展名或 --format 选择解析器与输入解码方式。reference 存在时：
+/// BAM/SAM 使用 ART 差分编解码器；FASTQ 使用参考比对存位置（FastqWithRef）。
 fn pick_format(
     path: &Path,
     explicit: Option<&str>,
@@ -252,8 +253,26 @@ fn pick_format(
         }
     };
     match name.as_str() {
-        "fastq" | "fq" => Ok((Box::new(genozip_rs::parse::fastq::Fastq), InputKind::Plain)),
-        "fastq.gz" | "fq.gz" => Ok((Box::new(genozip_rs::parse::fastq::Fastq), InputKind::GzText)),
+        "fastq" | "fq" => {
+            let codec: Box<dyn FormatCodec> = match reference {
+                Some(r) => {
+                    eprintln!("grz: 构建参考 minimizer 索引（一次性；基因组级约分钟级）…");
+                    Box::new(genozip_rs::parse::fastq::FastqWithRef::for_compress(r.clone())?)
+                }
+                None => Box::new(genozip_rs::parse::fastq::Fastq),
+            };
+            Ok((codec, InputKind::Plain))
+        }
+        "fastq.gz" | "fq.gz" => {
+            let codec: Box<dyn FormatCodec> = match reference {
+                Some(r) => {
+                    eprintln!("grz: 构建参考 minimizer 索引（一次性；基因组级约分钟级）…");
+                    Box::new(genozip_rs::parse::fastq::FastqWithRef::for_compress(r.clone())?)
+                }
+                None => Box::new(genozip_rs::parse::fastq::Fastq),
+            };
+            Ok((codec, InputKind::GzText))
+        }
         "sam" => {
             let codec: Box<dyn FormatCodec> = match reference {
                 Some(r) => Box::new(genozip_rs::parse::sam::SamWithRef::new(r.clone())),
@@ -883,6 +902,11 @@ fn paired_base_name(n1: &str) -> String {
 }
 
 fn cmd_compress_paired(a: &CompressArgs, quiet: bool, show_progress: bool) -> Result<(), GzError> {
+    if a.reference.is_some() {
+        return Err(GzError::UnsupportedFormat(
+            "--paired 暂不支持 --reference（单文件模式已支持 FASTQ 参考差分）".into(),
+        ));
+    }
     let r2 = a
         .input2
         .as_ref()

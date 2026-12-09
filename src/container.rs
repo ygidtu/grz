@@ -668,7 +668,9 @@ pub fn decompress_stream<R: Read, W: Write>(
     } else {
         if ref_present {
             let r = reference.as_ref().ok_or_else(|| {
-                GzError::NeedsReference("该 BAM 使用 ART 参考差分，解压需 --reference".into())
+                GzError::NeedsReference(
+                    "该文件使用参考差分编码（ART/FASTQ-REF），解压需 --reference".into(),
+                )
             })?;
             if r.digest() != ref_digest {
                 return Err(GzError::Integrity { expected: ref_digest, actual: r.digest() });
@@ -941,6 +943,7 @@ fn select_codec(
         match id {
             FORMAT_BAM => Ok(Box::new(crate::parse::bam::BamWithRef::new(r))),
             FORMAT_SAM => Ok(Box::new(crate::parse::sam::SamWithRef::new(r))),
+            FORMAT_FASTQ => Ok(Box::new(crate::parse::fastq::FastqWithRef::new(r))),
             _ => format_from_id(id),
         }
     } else {
