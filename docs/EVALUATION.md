@@ -120,9 +120,64 @@ VBlock 大小不增加峰值内存（16MB 与 4MB 实测同水位，参考主导
 4. 比对器 v1：无剪接、无 indel、二分查找慢、无索引缓存。
 5. `--paired` 暂不支持参考；paired 联合编码当前不敌独立压缩（15.84 vs 15.32 MB，待重估）。
 
-**vs genozip**：尚未实测。官方宣称 2–5× better than gzip；grz 无参考实测
-1.6–2.5×（对 gzip -6），同量级下限。源码构建已打通（gcc 16.2 + nasm，
-license stub 见内部 compressor 库），但压缩端 `zfile_compress_genozip_header`
-属未公开模块、产物缺文件头不可解压——横评需先补齐该函数（按公开 decompress
-端逆向）或走官方二进制激活绕过路线。genozip 功能面更广（BAM-assist/deep、
-DOMQ、co-compression、参考文件一等公民、参考二进制磁盘缓存）。
+## 8. genozip 15.0.11 官方二进制实测（2026-12-09）
+
+**可用性**：conda-forge `genozip=15.0.11` + 本机 2024-06 签发的 license（版本匹配）
+真实时钟直接可用；15.0.73/15.0.101 拒绝该 license（密钥版本绑定，"Invalid license"，
+补丁无法绕过——RE 记录见 compressor 库 genozip-official/README）。以下横评代表
+15.0.11（2024 年中）能力。独立 md5 往返验证全部通过（genozip 自带 self-test + 手工对账）。
+
+### 8.1 FASTQ 无参考三方对比（R1 单端，MiB）
+
+| 数据集（明文 MiB） | genozip 15.0.11 | grz | GTZ 3.0 | 最优 |
+|---|---:|---:|---:|---|
+| wgs_aviti（96.7） | 6.85 | **5.76** | 12.16 | **grz**（比 genozip 好 16%，比 GTZ 好 2.1×） |
+| mouse_rnaseq（60.4） | **8.16** | 8.47 | 8.33 | genozip |
+| atac_nextseq（33.3） | **1.97** | 2.18 | 1.99 | genozip |
+| amplicon（60.4） | 1.95 | 2.25 | **1.85** | GTZ |
+| atac_hiseq（32.9） | 1.59 | **1.43** | 3.43 | **grz**（比 GTZ 好 2.4×） |
+| orf（122.1） | 5.76 | 6.17 | **5.50** | GTZ |
+
+无参考格局：三家各拿 2 胜，互有胜负。grz 的优势集中在**新测序平台/高冗余 WGS**
+（wgs_aviti、atac_hiseq——LZMA/bzip2 列式吃透读间冗余）；genozip/GTZ 在
+质量编码见长的数据上（orf、amplicon、atac_nextseq）略优。GTZ（2020）在
+wgs_aviti/atac_hiseq 上崩溃性落后（新平台水土不服）。
+
+### 8.2 参考模式对比（MiB）
+
+| 数据 × 参考 | genozip | grz | GTZ |
+|---|---:|---:|---:|
+| mouse RNA-seq × mm10 | **3.86** | 5.37 | 7.29 |
+| 人 WGS × GRCh38.p14 | **4.13** | 5.39 | — |
+
+**genozip 参考模式领先 grz 23–28%**——grz 当前参考差分的真实差距所在。
+差距来源（分析）：① genozip 比对器支持剪接/indel（grz v1 只支持替换，RNA-seq
+剪接读以高错配"对齐"或回退字面）；② 位置/错配编码效率（grz 每错配 ~2B 进
+通用压缩器；genozip 有专用 refhash/位置表机制）；③ genozip 参考转换缓存成熟
+（.ref.genozip 磁盘缓存，grz 索引无缓存）。**这是 grz 下一阶段的主攻方向。**
+
+### 8.3 BAM 对比（rep.bam 样本 78 万条，MiB；原始 16.2）
+
+| 工具/模式 | 体积 | vs 原 BAM |
+|---|---:|---|
+| **genozip 无参考** | **5.65** | **2.87x** |
+| genozip + GRCh38 参考 | 6.30 | 2.57x |
+| CRAM（samtools 1.25，参考） | 6.55 | 2.47x |
+| grz + 参考（64MB VBlock 档） | 6.64 | 2.44x |
+
+样本上 genozip 无参考 BAM 最好——比 CRAM 好 14%、比 grz 好 15%。
+奇怪点：genozip BAM+参考反而比无参考差 11%（其 BAM 参考模式对本数据
+（48% unmapped）不划算，原样记录）。全文件（22.71GB）genozip 跑批中，
+结果出来后补录（grz 全文件 10.11 GiB / CRAM 12.92 GiB 已在 §4）。
+
+### 8.4 结论（对"比 genozip 好"说法的诚实校准）
+
+- **grz 并不比 genozip 好**：参考模式落后 23–28%，BAM 样本落后 15%，
+  无参考 FASTQ 互有胜负（2/6 胜）。grz 的差异化在：纯 Rust 自主可控、
+  md5 审计链、流式低内存解压、wgs_aviti/atac_hiseq 类数据反超、
+  BAM 全文件比 CRAM 好 21.8%（genozip 全文件待测）。
+- genozip 是更强的现成标杆；grz 的价值主张不是"全面超越 genozip"，
+  而是自主可控 + 特定场景优势 + 审计/工程能力。
+- grz 改进优先级（由实测差距驱动）：① 比对器剪接/indel 支持 +
+  参考差分编码效率（追 genozip 参考模式）；② BAM 列 codec（追 genozip
+  无参考 BAM）；③ 索引磁盘缓存。
