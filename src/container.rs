@@ -358,8 +358,15 @@ pub fn compress_stream<R: Read, W: Write>(
     let mut batch: Vec<(u32, u32, Vec<u8>)> = Vec::new();
     // `--fast` 选择器：首块探测出的 kind→胜者压缩器（只读，供后续块单路编码）。
     let mut winners: Option<HashMap<u8, (Codec, Compressor)>> = None;
+    // 分阶段计时（GRZ_TIMING=1 时输出；常规运行近零开销）
+    let timing = std::env::var_os("GRZ_TIMING").is_some();
+    let t_start = std::time::Instant::now();
+    let mut t_scan = std::time::Duration::ZERO;
+    let mut t_probe = std::time::Duration::ZERO;
+    let mut t_flush = std::time::Duration::ZERO;
 
     loop {
+        let t_iter = std::time::Instant::now();
         // 读取更多输入，尽量凑到一个可扫描的块
         if !at_eof && buf.len() < opts.vblock_bytes.saturating_add(1 << 16) {
             let n = reader.read(&mut scratch).map_err(GzError::Io)?;
@@ -369,7 +376,9 @@ pub fn compress_stream<R: Read, W: Write>(
                 buf.extend_from_slice(&scratch[..n]);
             }
         }
+        let t_s = std::time::Instant::now();
         let span = fmt.scan_vblock(&buf, opts.vblock_bytes, at_eof)?;
+        t_scan += t_s.elapsed();
         if span.bytes == 0 {
             if at_eof {
                 break;
@@ -383,7 +392,9 @@ pub fn compress_stream<R: Read, W: Write>(
 
         // 首块探测（在任何并行 flush 之前完成，保证确定性、无竞态）
         if opts.fast && winners.is_none() {
+            let t_p = std::time::Instant::now();
             winners = Some(probe_selectors(&input, None, fmt, opts)?);
+            t_probe += t_p.elapsed();
         }
 
         file_hash.update(&input);
@@ -394,6 +405,7 @@ pub fn compress_stream<R: Read, W: Write>(
         batch.push((vb_i, span.records as u32, input));
         vb_i += 1;
         if batch.len() >= threads {
+            let t_f = std::time::Instant::now();
             flush_batch(
                 &mut writer,
                 &mut batch,
@@ -404,7 +416,9 @@ pub fn compress_stream<R: Read, W: Write>(
                 &mut out_pos,
                 &mut stats,
             )?;
+            t_flush += t_f.elapsed();
         }
+        let _ = t_iter;
         if at_eof && buf.is_empty() {
             break;
         }
@@ -420,6 +434,17 @@ pub fn compress_stream<R: Read, W: Write>(
             &mut out_pos,
             &mut stats,
         )?;
+    }
+    if timing {
+        let wall = t_start.elapsed();
+        eprintln!(
+            "grz-timing: wall={:.2}s scan={:.2}s probe={:.2}s flush(并行编码+写)={:.2}s other={:.2}s",
+            wall.as_secs_f64(),
+            t_scan.as_secs_f64(),
+            t_probe.as_secs_f64(),
+            t_flush.as_secs_f64(),
+            (wall - t_scan - t_probe - t_flush).as_secs_f64()
+        );
     }
 
     // Footer

@@ -452,6 +452,10 @@ fn check_paired_md5(
 
 // ------------------------- 子命令 -------------------------
 
+/// 大输入自动 probe-then-fix 阈值（输入磁盘字节）：大文件下首块串行
+/// 探测成本被摊薄，净收益显著（BAM 实测 flush 时间 −70%、尺寸 +0.04%）。
+const LARGE_INPUT_BYTES: u64 = 1 << 30; // 1 GiB
+
 /// 解析 VBlock 字节数：`explicit_mb > 0` 时直接用；否则自适应——
 /// 输入磁盘大小 / 128，钳制 [4MB, 16MB]。
 /// 依据：大 VBlock 给 LZMA/bzip2 更长上下文（BAM 实测 4→16MB 比率 −3.7%），
@@ -502,6 +506,17 @@ fn cmd_compress(a: &CompressArgs, quiet: bool, show_progress: bool) -> anyhow::R
     } else {
         file_size_or_zero(&a.input)
     };
+    // 大输入自动 probe-then-fix（--fast 语义）：全候选评估是压缩耗时大头
+    // （perf：LZMA 候选 ~73%），大文件下首块串行探测成本被 N 个 VBlock
+    // 摊薄（BAM 样本实测 flush 7s→2s、尺寸 +0.04%）；小文件保持逐块选优
+    // （串行探测反而吃掉收益）。
+    let fast = a.fast || input_bytes > LARGE_INPUT_BYTES;
+    if fast && !a.fast {
+        eprintln!(
+            "grz: 大输入（>{} GiB），自动启用 probe-then-fix（--fast 语义）：速度 ~2-3×、尺寸约 +0.04%",
+            LARGE_INPUT_BYTES >> 30
+        );
+    }
     let opts = CompressOptions {
         vblock_bytes: resolve_vblock_bytes(a.vblock_mb, input_bytes),
         strategy,
@@ -510,7 +525,7 @@ fn cmd_compress(a: &CompressArgs, quiet: bool, show_progress: bool) -> anyhow::R
         checksum: !a.no_checksum,
         reference: reference.clone(),
         embed_reference: embed,
-        fast: a.fast,
+        fast,
     };
 
     let out_path = match &a.output {
@@ -938,6 +953,14 @@ fn cmd_compress_paired(a: &CompressArgs, quiet: bool, show_progress: bool) -> Re
 
     let strategy = Strategy::parse(&a.compressor)?;
     let input_bytes = file_size_or_zero(&a.input) + file_size_or_zero(r2);
+    // 大输入自动 probe-then-fix（同单文件路径）
+    let fast = a.fast || input_bytes > LARGE_INPUT_BYTES;
+    if fast && !a.fast {
+        eprintln!(
+            "grz: 大输入（>{} GiB），自动启用 probe-then-fix（--fast 语义）：速度 ~2-3×、尺寸约 +0.04%",
+            LARGE_INPUT_BYTES >> 30
+        );
+    }
     let opts = CompressOptions {
         vblock_bytes: resolve_vblock_bytes(a.vblock_mb, input_bytes),
         strategy,
@@ -946,7 +969,7 @@ fn cmd_compress_paired(a: &CompressArgs, quiet: bool, show_progress: bool) -> Re
         checksum: !a.no_checksum,
         reference: None,
         embed_reference: false,
-        fast: a.fast,
+        fast,
     };
     let out_path = match &a.output {
         Some(p) => p.clone(),

@@ -617,69 +617,7 @@ impl FormatCodec for Bam {
     }
 
     fn to_sections(&self, raw: &[u8]) -> GzResult<Vec<SectionData>> {
-        let mut secs = Vec::new();
-        let o0 = if raw.starts_with(b"BAM\x01") {
-            let (h, hl) = parse_bam_header(raw)?;
-            secs.push(SectionData { kind: bam_section::HEADER, data: bam_header_to_bytes(&h) });
-            hl
-        } else {
-            0usize
-        };
-        let mut o = o0;
-        let mut recs = Vec::new();
-        while o < raw.len() {
-            recs.push(parse_one_record(raw, &mut o)?);
-        }
-        let mut flag = Vec::new();
-        let mut mapq = Vec::new();
-        let mut bin = Vec::new();
-        let mut tlen = Vec::new();
-        let mut refid_v = Vec::new();
-        let mut pos_v = Vec::new();
-        let mut nref_v = Vec::new();
-        let mut npos_v = Vec::new();
-        let mut rn: Vec<&[u8]> = Vec::new();
-        let mut cig: Vec<Vec<u8>> = Vec::new();
-        let mut seq: Vec<&[u8]> = Vec::new();
-        let mut qual: Vec<&[u8]> = Vec::new();
-        let mut tags: Vec<&[u8]> = Vec::new();
-        let mut pad: Vec<u8> = Vec::new();
-        for r in &recs {
-            flag.extend_from_slice(&r.flag.to_le_bytes());
-            mapq.push(r.mapq);
-            bin.extend_from_slice(&r.bin.to_le_bytes());
-            tlen.extend_from_slice(&r.tlen.to_le_bytes());
-            refid_v.push(r.ref_id);
-            pos_v.push(r.pos);
-            nref_v.push(r.next_ref_id);
-            npos_v.push(r.next_pos);
-            rn.push(&r.read_name);
-            let mut cb = Vec::with_capacity(r.cigar.len() * 4);
-            for &c in &r.cigar {
-                cb.extend_from_slice(&c.to_le_bytes());
-            }
-            cig.push(cb);
-            seq.push(&r.seq);
-            qual.push(&r.qual);
-            tags.push(&r.tags);
-            pad.push(r.seq_pad & 0xf);
-        }
-        let cig_refs: Vec<&[u8]> = cig.iter().map(|v| v.as_slice()).collect();
-        secs.push(SectionData { kind: bam_section::FLAG, data: flag });
-        secs.push(SectionData { kind: bam_section::REFID, data: pack_delta_i32(&refid_v) });
-        secs.push(SectionData { kind: bam_section::POS, data: pack_delta_i32(&pos_v) });
-        secs.push(SectionData { kind: bam_section::MAPQ, data: mapq });
-        secs.push(SectionData { kind: bam_section::BIN, data: bin });
-        secs.push(SectionData { kind: bam_section::NEXT_REF, data: pack_delta_i32(&nref_v) });
-        secs.push(SectionData { kind: bam_section::NEXT_POS, data: pack_delta_i32(&npos_v) });
-        secs.push(SectionData { kind: bam_section::TLEN, data: tlen });
-        secs.push(SectionData { kind: bam_section::READ_NAME, data: pack_columns(&rn) });
-        secs.push(SectionData { kind: bam_section::CIGAR, data: pack_columns(&cig_refs) });
-        secs.push(SectionData { kind: bam_section::SEQ, data: pack_columns(&seq) });
-        secs.push(SectionData { kind: bam_section::QUAL, data: pack_columns(&qual) });
-        secs.push(SectionData { kind: bam_section::TAGS, data: pack_columns(&tags) });
-        secs.push(SectionData { kind: bam_section::SEQ_PAD, data: pad });
-        Ok(secs)
+        bam_sections(raw, None)
     }
 
     fn from_sections(&self, sections: &[SectionData]) -> GzResult<Vec<u8>> {
@@ -732,6 +670,160 @@ impl FormatCodec for Bam {
 }
 
 // ------------------------- ART 参考差分编码 -------------------------
+
+/// 单次解析的列式转置 + 可选 ART 参考差分编码（BAM 压缩性能关键路径）。
+///
+/// `reference=Some` 时 SEQ 段存 ART 差分 blob（[`art_blob`] 单趟就地错配，
+/// 与解析同循环完成）；其余 section 与普通 [`Bam::to_sections`] 完全一致。
+/// 旧实现为"Bam::to_sections + 全量重解析 + 逐记录物化期望向量"三重开销，
+/// 本函数将其融合为单趟——blob 字节与旧实现逐一相同（对账测试保证）。
+fn bam_sections(raw: &[u8], reference: Option<&Reference>) -> GzResult<Vec<SectionData>> {
+    let mut secs = Vec::new();
+    let o0 = if raw.starts_with(b"BAM\x01") {
+        let (h, hl) = parse_bam_header(raw)?;
+        secs.push(SectionData { kind: bam_section::HEADER, data: bam_header_to_bytes(&h) });
+        hl
+    } else {
+        0usize
+    };
+    let mut recs = Vec::new();
+    // ART 模式：blob 与解析同循环生成（免第二次全量重解析）；
+    // scratch 跨记录复用错配列表（免逐记录堆分配）。
+    let mut art: Option<Vec<Vec<u8>>> = reference.map(|_| Vec::new());
+    let mut scratch: Vec<(u32, u8)> = Vec::new();
+    let mut o = o0;
+    while o < raw.len() {
+        let r = parse_one_record(raw, &mut o)?;
+        if let (Some(art), Some(reference)) = (art.as_mut(), reference) {
+            art.push(art_blob(&r, reference, &mut scratch));
+        }
+        recs.push(r);
+    }
+    let mut flag = Vec::new();
+    let mut mapq = Vec::new();
+    let mut bin = Vec::new();
+    let mut tlen = Vec::new();
+    let mut refid_v = Vec::new();
+    let mut pos_v = Vec::new();
+    let mut nref_v = Vec::new();
+    let mut npos_v = Vec::new();
+    let mut rn: Vec<&[u8]> = Vec::new();
+    let mut cig: Vec<Vec<u8>> = Vec::new();
+    let mut seq: Vec<&[u8]> = Vec::new();
+    let mut qual: Vec<&[u8]> = Vec::new();
+    let mut tags: Vec<&[u8]> = Vec::new();
+    let mut pad: Vec<u8> = Vec::new();
+    for r in &recs {
+        flag.extend_from_slice(&r.flag.to_le_bytes());
+        mapq.push(r.mapq);
+        bin.extend_from_slice(&r.bin.to_le_bytes());
+        tlen.extend_from_slice(&r.tlen.to_le_bytes());
+        refid_v.push(r.ref_id);
+        pos_v.push(r.pos);
+        nref_v.push(r.next_ref_id);
+        npos_v.push(r.next_pos);
+        rn.push(&r.read_name);
+        let mut cb = Vec::with_capacity(r.cigar.len() * 4);
+        for &c in &r.cigar {
+            cb.extend_from_slice(&c.to_le_bytes());
+        }
+        cig.push(cb);
+        if art.is_none() {
+            seq.push(&r.seq);
+        }
+        qual.push(&r.qual);
+        tags.push(&r.tags);
+        pad.push(r.seq_pad & 0xf);
+    }
+    let cig_refs: Vec<&[u8]> = cig.iter().map(|v| v.as_slice()).collect();
+    // SEQ 段：ART 模式存差分 blob，否则普通序列列
+    let seq_data = match art.as_ref() {
+        Some(blobs) => {
+            let blob_refs: Vec<&[u8]> = blobs.iter().map(|v| v.as_slice()).collect();
+            pack_columns(&blob_refs)
+        }
+        None => pack_columns(&seq),
+    };
+    secs.push(SectionData { kind: bam_section::FLAG, data: flag });
+    secs.push(SectionData { kind: bam_section::REFID, data: pack_delta_i32(&refid_v) });
+    secs.push(SectionData { kind: bam_section::POS, data: pack_delta_i32(&pos_v) });
+    secs.push(SectionData { kind: bam_section::MAPQ, data: mapq });
+    secs.push(SectionData { kind: bam_section::BIN, data: bin });
+    secs.push(SectionData { kind: bam_section::NEXT_REF, data: pack_delta_i32(&nref_v) });
+    secs.push(SectionData { kind: bam_section::NEXT_POS, data: pack_delta_i32(&npos_v) });
+    secs.push(SectionData { kind: bam_section::TLEN, data: tlen });
+    secs.push(SectionData { kind: bam_section::READ_NAME, data: pack_columns(&rn) });
+    secs.push(SectionData { kind: bam_section::CIGAR, data: pack_columns(&cig_refs) });
+    secs.push(SectionData { kind: bam_section::SEQ, data: seq_data });
+    secs.push(SectionData { kind: bam_section::QUAL, data: pack_columns(&qual) });
+    secs.push(SectionData { kind: bam_section::TAGS, data: pack_columns(&tags) });
+    secs.push(SectionData { kind: bam_section::SEQ_PAD, data: pad });
+    Ok(secs)
+}
+
+/// 单趟 ART 编码：CIGAR 游走时直接比对参考碱基与读碱基，只收集错配位置——
+/// 不物化期望向量（旧 expected_bases 路径每条记录一次 Vec 堆分配 + 两遍扫描）。
+///
+/// 语义与旧 encode_seq_art 逐字节一致：
+/// - M/=/X：read[i] != 参考碱基 → 错配；参考越界/缺失 → 恒错配（EXP_SENT 语义，
+///   解包的 ASCII 序列不可能等于 0xFF 哨兵，两种实现判定相同）；
+/// - I/S：读碱基全计错配（EXP_SENT）；D/N：不消费 read；
+/// - 未比对 / contig 缺失 / CIGAR 查询长 ≠ seq 长 → 字面回退（mode 0）。
+fn art_blob(rec: &BamRecord, reference: &Reference, scratch: &mut Vec<(u32, u8)>) -> Vec<u8> {
+    let mut qlen = 0usize;
+    for &c in &rec.cigar {
+        if matches!((c & 0xf) as u8, 0 | 1 | 4 | 7 | 8) {
+            qlen += (c >> 4) as usize;
+        }
+    }
+    if rec.ref_id < 0 || rec.ref_id as usize >= reference.len() || qlen != rec.seq.len() {
+        let mut e = Vec::with_capacity(rec.seq.len() + 8);
+        e.push(0u8);
+        crate::varint::write_varint(&mut e, rec.seq.len() as u64);
+        e.extend_from_slice(&rec.seq);
+        e.push(rec.seq_pad & 0xf);
+        return e;
+    }
+    let contig = rec.ref_id as usize;
+    scratch.clear();
+    let mut ref_pos = rec.pos as i64;
+    let mut read_idx = 0usize;
+    for &c in &rec.cigar {
+        let len = (c >> 4) as i64;
+        match (c & 0xf) as u8 {
+            0 | 7 | 8 => {
+                for k in 0..len {
+                    let rp = ref_pos + k;
+                    let exp = if rp >= 0 { reference.base(contig, rp as usize) } else { None };
+                    if exp.map_or(true, |e| rec.seq[read_idx] != e) {
+                        scratch.push((read_idx as u32, rec.seq[read_idx]));
+                    }
+                    read_idx += 1;
+                }
+                ref_pos += len;
+            }
+            1 | 4 => {
+                for _ in 0..len {
+                    scratch.push((read_idx as u32, rec.seq[read_idx]));
+                    read_idx += 1;
+                }
+            }
+            2 | 3 => ref_pos += len, // D/N：不消费 read
+            _ => {}
+        }
+    }
+    debug_assert_eq!(read_idx, qlen);
+    let mut e = Vec::with_capacity(8 + scratch.len() * 2);
+    e.push(1u8);
+    crate::varint::write_varint(&mut e, rec.seq.len() as u64);
+    e.push(rec.seq_pad & 0xf);
+    crate::varint::write_varint(&mut e, scratch.len() as u64);
+    for &(i, b) in scratch.iter() {
+        crate::varint::write_varint(&mut e, i as u64);
+        e.push(b);
+    }
+    e
+}
 
 /// 期望碱基哨兵：该读位置不对齐参考（插入/软剪），必须显式存储。
 const EXP_SENT: u8 = 0xFF;
@@ -789,31 +881,6 @@ fn expected_bases(rec: &BamRecord, reference: &Reference) -> Option<Vec<u8>> {
         }
     }
     Some(expected)
-}
-
-/// 把一条记录的 SEQ 编码为 ART 差分（mode=1）或字面（mode=0）。
-fn encode_seq_art(rec: &BamRecord, reference: &Reference) -> Vec<u8> {
-    // 仅当 CIGAR 查询长度与 SEQ 长度一致时才用差分，保证可逆。
-    let exp = expected_bases(rec, reference).filter(|e| e.len() == rec.seq.len());
-    if let Some(exp) = exp {
-        let mut e = vec![1u8];
-        crate::varint::write_varint(&mut e, rec.seq.len() as u64);
-        e.push(rec.seq_pad & 0xf);
-        let mis: Vec<(usize, u8)> =
-            (0..rec.seq.len()).filter(|&i| rec.seq[i] != exp[i]).map(|i| (i, rec.seq[i])).collect();
-        crate::varint::write_varint(&mut e, mis.len() as u64);
-        for (i, b) in mis {
-            crate::varint::write_varint(&mut e, i as u64);
-            e.push(b);
-        }
-        e
-    } else {
-        let mut e = vec![0u8];
-        crate::varint::write_varint(&mut e, rec.seq.len() as u64);
-        e.extend_from_slice(&rec.seq);
-        e.push(rec.seq_pad & 0xf);
-        e
-    }
 }
 
 /// 从 ART 差分还原 ascii 序列与填充。
@@ -881,28 +948,9 @@ impl FormatCodec for BamWithRef {
         bam_scan(buf, max_bytes, final_chunk)
     }
     fn to_sections(&self, raw: &[u8]) -> GzResult<Vec<SectionData>> {
-        // 复用 Bam 的列式转置，但把 SEQ 换成 ART 差分。
-        let mut secs = Bam.to_sections(raw)?;
-        // 需要每条记录的 cigar/pos/ref_id 来计算期望；重新解析记录。
-        let o0 = if raw.starts_with(b"BAM\x01") {
-            let (_, hl) = parse_bam_header(raw)?;
-            hl
-        } else {
-            0usize
-        };
-        let mut o = o0;
-        let mut recs = Vec::new();
-        while o < raw.len() {
-            recs.push(parse_one_record(raw, &mut o)?);
-        }
-        let art: Vec<Vec<u8>> = recs.iter().map(|r| encode_seq_art(r, &self.reference)).collect();
-        let art_refs: Vec<&[u8]> = art.iter().map(|v| v.as_slice()).collect();
-        for s in secs.iter_mut() {
-            if s.kind == bam_section::SEQ {
-                s.data = pack_columns(&art_refs);
-            }
-        }
-        Ok(secs)
+        // 单次解析融合版：列式转置 + ART 差分 blob 同一记录循环完成
+        //（旧实现双份解析记录 + 逐记录物化期望向量——BAM 压缩耗时主因）。
+        bam_sections(raw, Some(&self.reference))
     }
     fn from_sections(&self, sections: &[SectionData]) -> GzResult<Vec<u8>> {
         let get = |kind: u8| -> &[u8] {
