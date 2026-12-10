@@ -151,6 +151,13 @@ impl Fastq {
             }
             Ok(())
         };
+        if data.first() == Some(&name_fmt::TEMPLATE_VARWIDE) {
+            if let Ok(names) = decode_names_varwide(data) {
+                if validate(&names).is_ok() {
+                    return Ok(names);
+                }
+            }
+        }
         if data.first() == Some(&name_fmt::TEMPLATE) {
             if let Ok(names) = decode_names_template(data) {
                 if validate(&names).is_ok() {
@@ -226,9 +233,31 @@ impl Fastq {
 /// 旧格式的首字节是名字首字符（可打印 ASCII），永远不会与 `0x01` 冲突。
 pub mod name_fmt {
     pub const TEMPLATE: u8 = 0x01;
+    /// 变宽 token 模板：数字列允许**位宽不一**（逐条解析成整数、不再要求同列定宽），
+    /// 适配 SRR `<run>.<序号>` 这类序号长度可变（4~9 位）的结构化名。
+    /// 与定宽 TEMPLATE(0x01) 用 flag 区分、并存兼容；数字列含前导零时编码失败回退。
+    /// 取 0x03：**必须避开 0x02**——那是 paired R2 的 `fq_paired_qname::MATE_REF`，
+    /// paired 解码分派先匹配 MATE_REF，撞了会把变宽模板误判成 mate 引用。
+    pub const TEMPLATE_VARWIDE: u8 = 0x03;
 }
 
-/// 把一批名字按"数字段/字母段"交替切成 token 列做模板编码。
+/// 把一个名字切成 (是否数字段, 段字节) 交替 token。定宽/变宽模板编码的公共分词。
+fn toks_of(name: &[u8]) -> Option<Vec<(bool, &[u8])>> {
+    let mut toks = Vec::new();
+    let mut i = 0;
+    while i < name.len() {
+        let d = name[i].is_ascii_digit();
+        let start = i;
+        while i < name.len() && name[i].is_ascii_digit() == d {
+            i += 1;
+        }
+        toks.push((d, &name[start..i]));
+    }
+    Some(toks)
+}
+
+/// 把一批名字按"数字段/字母段"交替切成 token 列做模板编码（数字列要求**同列位宽一致**；
+/// 位宽不一的结构化名见 [`encode_names_varwide`]）。
 ///
 /// 原理：测序仪产生的名字高度结构化（公共前缀 + 位宽固定的数字段），列式拆分后
 /// 常量列只存一份、数字列只存首值 + 相邻差分（zigzag varint），典型缩减 >95%。
@@ -238,20 +267,6 @@ fn encode_names_template(names: &[&[u8]]) -> Option<Vec<u8>> {
     if names.is_empty() || names[0].is_empty() {
         return None;
     }
-    fn toks_of(name: &[u8]) -> Option<Vec<(bool, &[u8])>> {
-        let mut toks = Vec::new();
-        let mut i = 0;
-        while i < name.len() {
-            let d = name[i].is_ascii_digit();
-            let start = i;
-            while i < name.len() && name[i].is_ascii_digit() == d {
-                i += 1;
-            }
-            toks.push((d, &name[start..i]));
-        }
-        Some(toks)
-    }
-
     let first = toks_of(names[0])?;
     let n_cols = first.len();
     if n_cols == 0 {
@@ -420,18 +435,175 @@ fn restore_num(value: u64, width: usize) -> Vec<u8> {
     }
 }
 
+/// [`encode_names_template`] 的**变宽**版：数字列不要求同列位宽一致（逐条解析成整数），
+/// 适配 SRR `<run>.<序号>` 这类序号长度可变（4~9 位）的结构化名——定宽版会被位宽检查挡掉。
+///
+/// 与定宽的差异：数字列不再存 `width`，逐条 parse 成 u64 后做差分+游程（同定宽）；因此
+/// **无法保留前导零**——任一数字段以 `0` 开头且长度 >1 时编码失败返回 `None`（调用方回退）。
+/// token 列型（数字/字母交替）与字母列"全列相同"的要求同定宽。成功时打
+/// [`name_fmt::TEMPLATE_VARWIDE`] flag，与定宽 TEMPLATE 并存兼容。
+fn encode_names_varwide(names: &[&[u8]]) -> Option<Vec<u8>> {
+    if names.is_empty() || names[0].is_empty() {
+        return None;
+    }
+    let first = toks_of(names[0])?;
+    let n_cols = first.len();
+    if n_cols == 0 {
+        return None;
+    }
+    // 列型（数字/字母）须逐列对齐；数字位宽允许不一。
+    let mut col_is_digit = Vec::with_capacity(n_cols);
+    for (d, _) in &first {
+        col_is_digit.push(*d);
+    }
+    let mut cols: Vec<Vec<&[u8]>> = vec![Vec::new(); n_cols];
+    for name in names {
+        let toks = toks_of(name)?;
+        if toks.len() != n_cols {
+            return None;
+        }
+        for (k, (d, _)) in toks.iter().enumerate() {
+            if *d != col_is_digit[k] {
+                return None;
+            }
+            cols[k].push(toks[k].1);
+        }
+    }
+
+    let zigzag = |v: i64| -> u64 { ((v << 1) ^ (v >> 63)) as u64 };
+    let mut body = Vec::new();
+    body.push(n_cols as u8);
+    for k in 0..n_cols {
+        if col_is_digit[k] {
+            // 数字列：逐条 parse u64；前导零会被变宽丢，遇到即回退。
+            let mut vals = Vec::with_capacity(names.len());
+            for s in &cols[k] {
+                if s.len() > 1 && s[0] == b'0' {
+                    return None;
+                }
+                let text = std::str::from_utf8(s).ok()?;
+                vals.push(text.parse::<u64>().ok()?);
+            }
+            // 差分 + 游程（同定宽）：连续相同差分合并为 (差分值, 重复次数)。
+            let mut rle: Vec<(i64, u64)> = Vec::new();
+            for i in 1..vals.len() {
+                let d = vals[i] as i64 - vals[i - 1] as i64;
+                match rle.last_mut() {
+                    Some(last) if last.0 == d => last.1 += 1,
+                    _ => rle.push((d, 1)),
+                }
+            }
+            body.push(2u8); // kind=2：变宽差分数字列（无 width 字节）
+            crate::varint::write_varint(&mut body, vals[0]);
+            crate::varint::write_varint(&mut body, rle.len() as u64);
+            for (d, runs) in &rle {
+                crate::varint::write_varint(&mut body, zigzag(*d));
+                crate::varint::write_varint(&mut body, *runs);
+            }
+        } else {
+            // 字母列：要求全列相同（否则回退），常量存储。
+            if cols[k].iter().any(|s| *s != cols[k][0]) {
+                return None;
+            }
+            body.push(0u8);
+            crate::varint::write_varint(&mut body, cols[k][0].len() as u64);
+            body.extend_from_slice(cols[k][0]);
+        }
+    }
+    let mut out = Vec::with_capacity(body.len() + 8);
+    out.push(name_fmt::TEMPLATE_VARWIDE);
+    crate::varint::write_varint(&mut out, names.len() as u64);
+    out.extend_from_slice(&body);
+    Some(out)
+}
+
+/// 解析 [`encode_names_varwide`] 的输出（`data` 含 flag 字节），还原全部名字。
+fn decode_names_varwide(data: &[u8]) -> GzResult<Vec<Vec<u8>>> {
+    let unzigzag = |v: u64| -> i64 { ((v >> 1) as i64) ^ -((v & 1) as i64) };
+    let mut pos = 1usize; // 跳过 flag
+    let n = crate::varint::read_varint(data, &mut pos)? as usize;
+    let n_cols = data
+        .get(pos)
+        .copied()
+        .ok_or_else(|| GzError::InvalidFile("QNAME 变宽模板截断（列数缺失）".into()))?
+        as usize;
+    pos += 1;
+    let mut cols: Vec<Vec<Vec<u8>>> = Vec::with_capacity(n_cols);
+    for _ in 0..n_cols {
+        let kind = data
+            .get(pos)
+            .copied()
+            .ok_or_else(|| GzError::InvalidFile("QNAME 变宽模板截断（列头缺失）".into()))?;
+        pos += 1;
+        match kind {
+            0 => {
+                // 常量字母列
+                let len = crate::varint::read_varint(data, &mut pos)? as usize;
+                if pos + len > data.len() {
+                    return Err(GzError::InvalidFile("QNAME 变宽模板越界（字母列）".into()));
+                }
+                let s = data[pos..pos + len].to_vec();
+                pos += len;
+                cols.push(vec![s; n]);
+            }
+            2 => {
+                // 变宽差分数字列（无 width 字节）：varint(首值) + varint(游程数) + [(zigzag差分, 重复数)]*
+                let mut prev = crate::varint::read_varint(data, &mut pos)?;
+                let n_runs = crate::varint::read_varint(data, &mut pos)? as usize;
+                let mut col = Vec::with_capacity(n);
+                col.push(prev.to_string().into_bytes()); // 编码保证无前导零，按值还原即对
+                let mut produced = 1usize;
+                for _ in 0..n_runs {
+                    let d = unzigzag(crate::varint::read_varint(data, &mut pos)?);
+                    let runs = crate::varint::read_varint(data, &mut pos)? as usize;
+                    for _ in 0..runs {
+                        prev = (prev as i64 + d) as u64;
+                        col.push(prev.to_string().into_bytes());
+                        produced += 1;
+                    }
+                }
+                if produced != n {
+                    return Err(GzError::InvalidFile(format!(
+                        "QNAME 变宽模板数字列数量不符: {produced} vs {n}"
+                    )));
+                }
+                cols.push(col);
+            }
+            _ => {
+                return Err(GzError::InvalidFile(format!(
+                    "QNAME 变宽模板未知列类型 {kind}"
+                )))
+            }
+        }
+    }
+    // 按列拼接回名字
+    let mut out = vec![Vec::new(); n];
+    for col in &cols {
+        for (i, s) in col.iter().enumerate() {
+            out[i].extend_from_slice(s);
+        }
+    }
+    Ok(out)
+}
+
 impl Fastq {
     /// 把一批名字编码为 QNAME 段数据：模板编码与 legacy 择优（都带 flag 前缀）。
     pub(crate) fn encode_qname_section(records: &[FastqRecord]) -> Vec<u8> {
         // 纯拼接（与 codec_version 1 的旧格式完全一致，无 flag 开销）
         let qnames: Vec<&[u8]> = records.iter().map(|r| r.name.as_slice()).collect();
-        let concat = Fastq::concat(&qnames);
-        if let Some(t) = encode_names_template(&qnames) {
-            if t.len() < concat.len() {
-                return t;
+        let mut best = Fastq::concat(&qnames);
+        // 变宽模板（数字列位宽不一也能吃）与定宽模板择优；都比拼接小才采用。
+        if let Some(t) = encode_names_varwide(&qnames) {
+            if t.len() < best.len() {
+                best = t;
             }
         }
-        concat
+        if let Some(t) = encode_names_template(&qnames) {
+            if t.len() < best.len() {
+                best = t;
+            }
+        }
+        best
     }
 }
 
