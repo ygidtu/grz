@@ -418,3 +418,29 @@ token：match 94.2%）**：
 
 **落地纪律**：每项优化以 `scripts/bench/ --gate` 四维回归（比率/时长/内存/
 完好性）验收，基线入库，回退即失败。
+
+### 9.4 libbsc 上下文混合接入（2026-12-10，`5d9387f`）
+
+QUAL/TAGS 高熵列改用 **libbsc**（Apache-2.0，BWT+QLFC 上下文混合；vendored 于 `bsc/`，
+可移植基线构建——无 `-march`/无 OpenMP，见 `bsc/README.md`）替代 bzip2/lzma。纯 Rust CM
+候选逐一实测均不合格（bmrc 慢 ~35×且 GPL-3.0、augur 仅 0.1 MB/s、DataCortex 只打 JSON），
+libbsc 是唯一 够快+许可宽松+成熟+适配基因组 的选项。
+
+**门控**：仅 QUAL/TAGS 段挂载（BAM kind 62/63、FASTQ 5、SAM 41/42）；SEQ/READ_NAME 等
+字典型列仍走 LZMA（libbsc 在其上无优势且最慢）。喂原始字节——libbsc 内部建模已涵盖差分，
+QUAL 段 codec 自动从 delta 切到 raw。
+
+**干净 A/B（本轮实测，非全量）**：
+- BAM rn_sample（100 万读）：9,077,288 → 8,665,931 B（**−4.53%**）。
+- FASTQ mouse_rnaseq（20 万读 R1）：8,860,472 → 8,439,582 B（**−4.75%**），QUAL 段
+  159,024 → 129,852 B（−18.3%）。对照 §8.1 genozip 8.16 MiB（同数据同档）：grz 由
+  8.45 MiB（落后 ~3.5%）升至 8.05 MiB（**反超 ~1.3%**）。
+- 无损：BAM 底层裸内容 md5 与原始一致 + `grz verify` 通过；FASTQ verify 通过。向后兼容：
+  新 grz 可解压旧 .grz。132 测试全过、clippy 全目标 0。
+
+**速度**：libbsc 单线程 ~26 MB/s 压 / ~30 MB/s 解（未启用 OpenMP），并行靠 rayon 跨 VBlock；
+QUAL/TAGS 仅占部分 section，整体吞吐影响待全文件计时确认。
+
+> 注：§1/§4/§8 各表数字均为 **libbsc 接入前** 基线；本轮仅做样本级 A/B，全数据集/全文件
+> 重跑待 bench gate 统一刷新。libbsc 主要收窄 §9.1 的"质量编码"差距项（mouse_rnaseq、
+> atac_nextseq、orf、amplicon 的 QUAL 部分）与 §9.2 P3 的 BAM QUAL/TAGS。
