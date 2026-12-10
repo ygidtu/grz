@@ -563,6 +563,10 @@ pub mod bam_section {
     /// no-ref SEQ 段：4-bit IUPAC 打包。与旧 SEQ 段并存——`from_sections` 按存在与否
     /// 分派（有 SEQ_PACKED 用之，否则回退 SEQ），故兼容旧文件；ART 差分仍走 SEQ。
     pub const SEQ_PACKED: u8 = 65;
+    /// READ_NAME 段：变宽 token 模板编码。与旧 READ_NAME 段（pack_columns）并存——
+    /// `from_sections` 按存在与否分派，老文件照常解。结构化读名（SRR `<run>.<序号>` 序号
+    /// 位宽可变）由此吃上列式红利；不成形的读名回退 pack_columns。
+    pub const READ_NAME_TMPL: u8 = 66;
 }
 
 /// no-ref SEQ 的 4-bit IUPAC 打包：`[varint count][varint base_len_i]*[4bit 数据]`。
@@ -688,7 +692,7 @@ impl FormatCodec for Bam {
         if let Some(h) = sections.iter().find(|s| s.kind == bam_section::HEADER) {
             out.extend_from_slice(&h.data);
         }
-        let rn = unpack_columns(get(bam_section::READ_NAME))?;
+        let rn = decode_read_names(sections)?;
         let n = rn.len();
         let cig = unpack_columns(get(bam_section::CIGAR))?;
         // SEQ：优先新 SEQ_PACKED（4-bit 打包）；旧文件（ASCII SEQ 段）回退旧段
@@ -731,6 +735,32 @@ impl FormatCodec for Bam {
             out.extend_from_slice(&bam_record_to_bytes(&r));
         }
         Ok(out)
+    }
+}
+
+/// READ_NAME 编解码：优先变宽 token 模板（SRR `<run>.<序号>` 这类序号位宽可变的结构化读名），
+/// 不成形则回退 pack_columns。Bam 与 BamWithRef 共用（读名与参考无关）。
+fn encode_read_names(rn: &[&[u8]]) -> (u8, Vec<u8>) {
+    let pc = pack_columns(rn);
+    if let Some(tmpl) = crate::parse::fastq::encode_names_varwide(rn) {
+        if tmpl.len() < pc.len() {
+            return (bam_section::READ_NAME_TMPL, tmpl);
+        }
+    }
+    (bam_section::READ_NAME, pc)
+}
+
+/// [`encode_read_names`] 的逆：按段类型分派；老文件（READ_NAME=pack_columns）走原路径。
+fn decode_read_names(sections: &[SectionData]) -> GzResult<Vec<Vec<u8>>> {
+    if let Some(tmpl) = sections.iter().find(|s| s.kind == bam_section::READ_NAME_TMPL) {
+        crate::parse::fastq::decode_names_varwide(&tmpl.data)
+    } else {
+        let data = sections
+            .iter()
+            .find(|s| s.kind == bam_section::READ_NAME)
+            .map(|s| s.data.as_slice())
+            .unwrap_or(&[]);
+        unpack_columns(data)
     }
 }
 
@@ -817,7 +847,8 @@ fn bam_sections(raw: &[u8], reference: Option<&Reference>) -> GzResult<Vec<Secti
     secs.push(SectionData { kind: bam_section::NEXT_REF, data: pack_delta_i32(&nref_v) });
     secs.push(SectionData { kind: bam_section::NEXT_POS, data: pack_delta_i32(&npos_v) });
     secs.push(SectionData { kind: bam_section::TLEN, data: tlen });
-    secs.push(SectionData { kind: bam_section::READ_NAME, data: pack_columns(&rn) });
+    let (rn_kind, rn_data) = encode_read_names(&rn);
+    secs.push(SectionData { kind: rn_kind, data: rn_data });
     secs.push(SectionData { kind: bam_section::CIGAR, data: pack_columns(&cig_refs) });
     secs.push(SectionData { kind: seq_kind, data: seq_data });
     secs.push(SectionData { kind: bam_section::QUAL, data: pack_columns(&qual) });
@@ -1025,7 +1056,7 @@ impl FormatCodec for BamWithRef {
         if let Some(h) = sections.iter().find(|s| s.kind == bam_section::HEADER) {
             out.extend_from_slice(&h.data);
         }
-        let rn = unpack_columns(get(bam_section::READ_NAME))?;
+        let rn = decode_read_names(sections)?;
         let n = rn.len();
         let cig = unpack_columns(get(bam_section::CIGAR))?;
         let seq_art = unpack_columns(get(bam_section::SEQ))?;

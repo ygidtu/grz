@@ -442,7 +442,7 @@ fn restore_num(value: u64, width: usize) -> Vec<u8> {
 /// **无法保留前导零**——任一数字段以 `0` 开头且长度 >1 时编码失败返回 `None`（调用方回退）。
 /// token 列型（数字/字母交替）与字母列"全列相同"的要求同定宽。成功时打
 /// [`name_fmt::TEMPLATE_VARWIDE`] flag，与定宽 TEMPLATE 并存兼容。
-fn encode_names_varwide(names: &[&[u8]]) -> Option<Vec<u8>> {
+pub(crate) fn encode_names_varwide(names: &[&[u8]]) -> Option<Vec<u8>> {
     if names.is_empty() || names[0].is_empty() {
         return None;
     }
@@ -518,7 +518,7 @@ fn encode_names_varwide(names: &[&[u8]]) -> Option<Vec<u8>> {
 }
 
 /// 解析 [`encode_names_varwide`] 的输出（`data` 含 flag 字节），还原全部名字。
-fn decode_names_varwide(data: &[u8]) -> GzResult<Vec<Vec<u8>>> {
+pub(crate) fn decode_names_varwide(data: &[u8]) -> GzResult<Vec<Vec<u8>>> {
     let unzigzag = |v: u64| -> i64 { ((v >> 1) as i64) ^ -((v & 1) as i64) };
     let mut pos = 1usize; // 跳过 flag
     let n = crate::varint::read_varint(data, &mut pos)? as usize;
