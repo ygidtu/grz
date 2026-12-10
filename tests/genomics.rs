@@ -239,7 +239,7 @@ fn seq_section_comp(container: &[u8]) -> u32 {
     p.vblocks
         .iter()
         .flat_map(|v| v.sections.iter())
-        .filter(|s| s.meta.kind == 61) // SEQ
+        .filter(|s| s.meta.kind == 61 || s.meta.kind == 65) // SEQ: 61=ART blob/旧 ASCII, 65=no-ref 4bit 打包
         .map(|s| s.meta.comp_len)
         .sum()
 }

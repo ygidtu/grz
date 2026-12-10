@@ -560,6 +560,66 @@ pub mod bam_section {
     pub const QUAL: u8 = 62;
     pub const TAGS: u8 = 63;
     pub const SEQ_PAD: u8 = 64;
+    /// no-ref SEQ 段：4-bit IUPAC 打包。与旧 SEQ 段并存——`from_sections` 按存在与否
+    /// 分派（有 SEQ_PACKED 用之，否则回退 SEQ），故兼容旧文件；ART 差分仍走 SEQ。
+    pub const SEQ_PACKED: u8 = 65;
+}
+
+/// no-ref SEQ 的 4-bit IUPAC 打包：`[varint count][varint base_len_i]*[4bit 数据]`。
+/// 每碱基 4 bit（SEQ_TABLE nibble），2 碱基/字节、高 nibble 在前；每条序列独立补齐到字节边界。
+/// base_len 必须单独存：打包长度 ceil(L/2) 无法反推原长 L（奇数长度会丢 1 个 nibble）。
+/// 仅适用于纯 IUPAC 序列（BAM 解析保证 seq 逐字节来自 SEQ_TABLE，position 必命中）；
+/// ART 差分分支不走这里。
+fn pack_seq_4bit(seqs: &[&[u8]]) -> Vec<u8> {
+    let mut out = Vec::new();
+    crate::varint::write_varint(&mut out, seqs.len() as u64);
+    for s in seqs {
+        crate::varint::write_varint(&mut out, s.len() as u64);
+    }
+    for s in seqs {
+        let mut acc = 0u8;
+        let mut nbits = 0u32;
+        for &b in *s {
+            let nib = SEQ_TABLE.iter().position(|&c| c == b).unwrap_or(0) as u8;
+            acc = (acc << 4) | nib;
+            nbits += 4;
+            if nbits == 8 {
+                out.push(acc);
+                acc = 0;
+                nbits = 0;
+            }
+        }
+        if nbits > 0 {
+            out.push(acc << (8 - nbits));
+        }
+    }
+    out
+}
+
+/// [`pack_seq_4bit`] 的逆：按 base_len 从 4-bit 数据还原 ASCII 序列。
+fn unpack_seq_4bit(data: &[u8]) -> GzResult<Vec<Vec<u8>>> {
+    let mut pos = 0usize;
+    let count = crate::varint::read_varint(data, &mut pos)? as usize;
+    let mut lens = Vec::with_capacity(count.min(1 << 20));
+    for _ in 0..count {
+        lens.push(crate::varint::read_varint(data, &mut pos)? as usize);
+    }
+    let mut seqs = Vec::with_capacity(count);
+    for &l in &lens {
+        let n_bytes = l.div_ceil(2);
+        if pos + n_bytes > data.len() {
+            return Err(GzError::InvalidFile("SEQ_PACKED 数据越界".into()));
+        }
+        let mut seq = Vec::with_capacity(l);
+        for k in 0..l {
+            let byte = data[pos + k / 2];
+            let nib = if k % 2 == 0 { byte >> 4 } else { byte & 0x0f };
+            seq.push(SEQ_TABLE[(nib & 0x0f) as usize]);
+        }
+        pos += n_bytes;
+        seqs.push(seq);
+    }
+    Ok(seqs)
 }
 
 pub struct Bam;
@@ -631,7 +691,12 @@ impl FormatCodec for Bam {
         let rn = unpack_columns(get(bam_section::READ_NAME))?;
         let n = rn.len();
         let cig = unpack_columns(get(bam_section::CIGAR))?;
-        let seq = unpack_columns(get(bam_section::SEQ))?;
+        // SEQ：优先新 SEQ_PACKED（4-bit 打包）；旧文件（ASCII SEQ 段）回退旧段
+        let seq = if let Some(sp) = sections.iter().find(|s| s.kind == bam_section::SEQ_PACKED) {
+            unpack_seq_4bit(&sp.data)?
+        } else {
+            unpack_columns(get(bam_section::SEQ))?
+        };
         let qual = unpack_columns(get(bam_section::QUAL))?;
         let tags = unpack_columns(get(bam_section::TAGS))?;
         let flag = get(bam_section::FLAG);
@@ -736,13 +801,13 @@ fn bam_sections(raw: &[u8], reference: Option<&Reference>) -> GzResult<Vec<Secti
         pad.push(r.seq_pad & 0xf);
     }
     let cig_refs: Vec<&[u8]> = cig.iter().map(|v| v.as_slice()).collect();
-    // SEQ 段：ART 模式存差分 blob，否则普通序列列
-    let seq_data = match art.as_ref() {
+    // SEQ 段：ART 模式存差分 blob（SEQ 段）；no-ref 用 4-bit 打包（SEQ_PACKED 段，新格式）
+    let (seq_kind, seq_data) = match art.as_ref() {
         Some(blobs) => {
             let blob_refs: Vec<&[u8]> = blobs.iter().map(|v| v.as_slice()).collect();
-            pack_columns(&blob_refs)
+            (bam_section::SEQ, pack_columns(&blob_refs))
         }
-        None => pack_columns(&seq),
+        None => (bam_section::SEQ_PACKED, pack_seq_4bit(&seq)),
     };
     secs.push(SectionData { kind: bam_section::FLAG, data: flag });
     secs.push(SectionData { kind: bam_section::REFID, data: pack_delta_i32(&refid_v) });
@@ -754,7 +819,7 @@ fn bam_sections(raw: &[u8], reference: Option<&Reference>) -> GzResult<Vec<Secti
     secs.push(SectionData { kind: bam_section::TLEN, data: tlen });
     secs.push(SectionData { kind: bam_section::READ_NAME, data: pack_columns(&rn) });
     secs.push(SectionData { kind: bam_section::CIGAR, data: pack_columns(&cig_refs) });
-    secs.push(SectionData { kind: bam_section::SEQ, data: seq_data });
+    secs.push(SectionData { kind: seq_kind, data: seq_data });
     secs.push(SectionData { kind: bam_section::QUAL, data: pack_columns(&qual) });
     secs.push(SectionData { kind: bam_section::TAGS, data: pack_columns(&tags) });
     secs.push(SectionData { kind: bam_section::SEQ_PAD, data: pad });
