@@ -517,6 +517,7 @@ dependencies = [
  "anyhow",
  "brotli",
  "bzip2",
+ "cc",
  "clap",
  "crc32fast",
  "criterion",

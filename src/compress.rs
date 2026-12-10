@@ -20,6 +20,12 @@ pub enum Compressor {
     /// bzip2 容器（BWT + Huffman）。与 LZMA 互补：质量/标签类列上实测更优
     /// （BAM QUAL +13%、TAGS +38%、FASTQ QUAL +7~11%），SEQ/NAME 类则 LZMA 更优。
     Bzip2,
+    /// libbsc 上下文混合压缩器（BWT + QLFC，Apache-2.0，vendored 于 `bsc/`）。
+    /// QUAL/TAGS 这类高熵列上显著优于 bzip2/lzma（实测 rn_sample：QUAL −16.7%、TAGS −9.7%）；
+    /// SEQ/READ_NAME 等字典型列上不如 LZMA，故 container 仅在 QUAL/TAGS 段挂载（见
+    /// `container::bsc_eligible`）。单线程（未启用 OpenMP），并行交给 rayon 跨 VBlock；
+    /// `level` 被忽略（libbsc 用固定参数建模）。
+    Bsc,
 }
 
 impl Compressor {
@@ -32,6 +38,7 @@ impl Compressor {
             Compressor::Zstd => 4,
             Compressor::Lzma => 5,
             Compressor::Bzip2 => 6,
+            Compressor::Bsc => 7,
         }
     }
 
@@ -44,6 +51,7 @@ impl Compressor {
             4 => Ok(Compressor::Zstd),
             5 => Ok(Compressor::Lzma),
             6 => Ok(Compressor::Bzip2),
+            7 => Ok(Compressor::Bsc),
             _ => Err(GzError::InvalidFile(format!("未知 compressor id={id}"))),
         }
     }
@@ -57,6 +65,7 @@ impl Compressor {
             "zstd" | "zst" => Ok(Compressor::Zstd),
             "lzma" | "xz" => Ok(Compressor::Lzma),
             "bzip2" | "bz2" => Ok(Compressor::Bzip2),
+            "bsc" | "libbsc" => Ok(Compressor::Bsc),
             other => Err(GzError::Codec(format!("未知压缩器: {other}"))),
         }
     }
@@ -112,6 +121,8 @@ impl Compressor {
                 e.write_all(data)?;
                 e.finish().map_err(|err| GzError::Codec(format!("bzip2 压缩失败: {err}")))
             }
+            // libbsc：level 不入参（固定参数建模）；不可压时内部回退 store，只会更小不会失败。
+            Compressor::Bsc => crate::bsc::compress(data),
         }
     }
 
@@ -148,6 +159,7 @@ impl Compressor {
                     .map_err(|e| GzError::Codec(format!("bzip2 解压失败: {e}")))?;
                 Ok(out)
             }
+            Compressor::Bsc => crate::bsc::decompress(buf),
         }
     }
 }

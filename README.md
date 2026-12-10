@@ -9,6 +9,7 @@
 ## 许可与差异声明（重要）
 - 当前目录的 `genozip` 二进制是 **Genozip Limited 商业许可**（"Patent pending"，需激活）。本项目**不复制其源码、不做字节兼容、不实现任何激活/许可证/网络校验**。
 - 容器格式 `.grz` 为**原创**（见 [`docs/FORMAT.md`](docs/FORMAT.md)），与 Genozip **不二进制兼容**；对文本格式保证**字节级**往返，对 BAM 保证**语义级**往返（关键字段一致，BGZF 块边界可不同）。
+- **vendored 第三方依赖**：[`bsc/`](bsc/README.md) 是 [libbsc](http://libbsc.com/)（**Apache-2.0**，Ilya Grebnov，v3.3.12）的原样拷贝，用于 QUAL/TAGS 段的上下文混合压缩（`Compressor::Bsc`）；与本项目 MIT 许可兼容，详见 [`bsc/README.md`](bsc/README.md)。
 - 仅用于学习研究。
 
 ## 支持格式与输入
@@ -68,7 +69,7 @@ cargo zigbuild --release --target x86_64-unknown-linux-musl
 - 架构需匹配（x86_64 二进制不能在 arm64 运行）；libdeflate/zstd 的 SIMD 为运行时 dispatch，x86_64 内 SSE2/AVX2 安全。
 
 ### 纯 Rust 无 C 构建（可选）
-若目标环境完全无 C 工具链，可移除 `libdeflater`/`zstd` 依赖，仅保留纯 Rust 后端（brotli/lz4/flate2）：功能与格式不变，但 deflate 压缩与 zstd 解压吞吐下降。
+若目标环境完全无 C/C++ 工具链，可移除 `libdeflater`/`zstd`/`bsc`（libbsc）依赖，仅保留纯 Rust 后端（brotli/lz4/flate2/bzip2/xz2）：功能与格式不变（.grz 与旧文件互读不受影响），但 deflate/zstd 吞吐下降，且失去 libbsc 在 QUAL/TAGS 上的收益（实测 rn_sample 约 −4.5%）。libbsc 为 C++ 依赖，构建需 `g++`/`clang++`（见 [`build.rs`](build.rs)）。
 
 ## 使用
 ```bash

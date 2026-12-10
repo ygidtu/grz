@@ -189,6 +189,24 @@ pub struct ParsedContainer {
 
 // ------------------------- 编码单个 VBlock -------------------------
 
+/// 该 section 是否值得作为 libbsc（上下文混合）候选参与择优。
+///
+/// libbsc 在 QUAL/TAGS 这类高熵列上大赢（rn_sample 实测 QUAL −16.7%、TAGS −9.7%），
+/// 但在 SEQ/READ_NAME 等字典型列上不如 LZMA，且 libbsc 是最慢的压缩器——在不占优的段上
+/// 跑它是纯耗时，故按 section kind 门控。各格式 kind 编号互不重叠（BAM 50–66、FASTQ 1–5、
+/// SAM 30–42），联合匹配安全；VCF 暂不纳入（其 QUAL 为单一浮点列、低熵收益小）。
+fn bsc_eligible(kind: u8) -> bool {
+    use crate::parse::{bam::bam_section, fq_section, sam::sam_section};
+    matches!(
+        kind,
+        bam_section::QUAL
+            | bam_section::TAGS
+            | fq_section::QUAL
+            | sam_section::QUAL
+            | sam_section::TAGS
+    )
+}
+
 /// 对一个 section 的原始数据评估候选 (codec, compressor) 组合，返回最优。
 /// 候选集：`Codec::pick` 的变换 × 各压缩器 + (Raw, Lzma)——
 /// 列式原始字节对 LZMA 更友好（实测 ORF SEQ：raw+LZMA-9e 3.0MB vs 2bit+brotli 5.79MB）。
@@ -241,6 +259,11 @@ fn compress_section_candidates(
             }
             // (Raw, Lzma)：跳过 codec 变换，原始 section 字节直接进 LZMA
             consider(Codec::Raw, Compressor::Lzma)?;
+            // libbsc（上下文混合）：仅 QUAL/TAGS 这类高熵列尝试（见 [`bsc_eligible`]）。
+            // 喂原始 section 字节：libbsc 内部建模已涵盖差分变换，实测 raw ≥ delta。
+            if bsc_eligible(kind) {
+                consider(Codec::Raw, Compressor::Bsc)?;
+            }
             Ok(best.expect("候选非空"))
         }
     }
@@ -1013,6 +1036,7 @@ fn comp_name(id: u8) -> &'static str {
         4 => "zstd",
         5 => "lzma",
         6 => "bzip2",
+        7 => "bsc",
         _ => "?",
     }
 }
