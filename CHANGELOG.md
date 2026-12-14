@@ -1,6 +1,13 @@
 ## [Unreleased]
 
 ### Added
+- **BAM 数据自建参考（self-ref）= 默认**（`0a585fa`，同轮反转去 flag）：逐 VBlock 首读模板库（`SEQ_TMPL`=67，ASCII 列式、首现序）+ per-record 差分（`SEQ`=61：SR_LIT/SR_MATCH/SR_DELTA）+ 扁平流（`SEQ_PACKED`=65：unmapped + 长度不符）。**无 flag、无外部基因组**（解压 `bam_reconstruct` 按 SEQ_TMPL 自动识别）。机制 = genozip REF_INTERNAL（数据自建参考、单遍 first-read-as-reference）。编码修复：unmapped 从 blob 分流入扁平流 + 模板 ASCII（比 4bit 小 ~17%）。rep.bam 实测总 −5.4%（7,740,855→7,323,219，18.13x）、序列 −14.5%；稀疏合成（1.00 reads/pos）−5.6%——重复率全区间赢、机制对重复率不敏感，故转默认、删 `--self-ref` flag（`Bam` 全序列 codec 留作旧文件解压）。verify 无损（32 VBlock/513 Section）+ 103 单测。
+- **libbsc 上下文混合接入 QUAL/TAGS**（`5d9387f`，Apache-2.0，vendored `bsc/`）：高熵列 BWT+QLFC 上下文混合替代 bzip2/lzma。干净 A/B：BAM rn_sample −4.53%、mouse_rnaseq −4.75%（QUAL 段 −18.3%，mouse 上 grz 反超 genozip）。门控仅 QUAL/TAGS 段（BAM 62/63、FASTQ 5、SAM 41/42）；SEQ/READ_NAME 仍 LZMA。约束：含 Bsc 段（compressor id=7）的 .grz 需启用 libbsc 的构建解压。
+- **DnaCtx SEQ order-2 上下文模型**（`7dc2ffb`）：order-2 上下文模型 + range 编码，接入 SEQ_PACKED 候选。
+- **cross_eval 固定横评管线**（`359c9d4`，`9e94e07` 加 grz-sr 行）：FASTQ(mouse_rnaseq, orf) · BAM(rep.bam) · VCF(bp_1m) × grz/genozip/gtz/xz；hyperfine 计时/内存 + 解压 md5 完好性；基线入库（`cross_eval_baseline.csv`）。
+- **文档整理**：删 PERF_REPORT（过时+占位符）；GENOZIP_PARITY 并入 EVALUATION；CODEC_OPTIMIZATION 耐久内容入 FORMAT（codec 架构 + Bsc 约束）与 GRZ_TASK_PLAN（设计注记）；GRZ_TASK_PLAN 重构为权威计划（速度+比率双 P0 + 验收标准框架 + reads/pos 测试矩阵）。
+
+### Added
 - **`--keep-original-gz` / `-k`：保留原 .gz 文件字节（文件级 md5 同一，可选）**：`.gz` 输入把原文件整个字节流原样入容器（新 `FORMAT_RAW=5` + `src/parse/raw.rs` 直通 codec，`scan_vblock` 按字节切块/单段 RAW_BLOB），解压零参数还原原文件字节（输出名恒用容器内原始名，流式路径回退缓冲路径取 footer 原名）。与 `-r/-R` clap 冲突拦截；明文输入报错；BAM 暂不接入。清单内容行保留 .gz 原名与原文件 md5。实测（atac_hiseq_1.fq.gz，删原文件后 cmp 字节级一致）：1.22x vs 列式 24.1x（+131%），已贴近"存原始 .gz 字节"地板（brotli 地板 3.44MB，差 0.65%）。**对照（干净复核）**：genozip 对普通 .gz **不提供文件级同一**（默认/`--bgzf=exact` 均重压缩 .gz 字节、仅内容无损）——本参数非"追平 genozip"，而是填补 genozip 不具备的能力；先前"genozip 兼得字节同一"系有缺陷实验假阳性（容器名写错致 genounzip 静默失败 + 比对未动原文件），已勘误。测试：raw codec 单测（切块/往返/结构拒绝）+ roundtrip 多 VBlock 集成。
 
 ### Changed

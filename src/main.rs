@@ -84,6 +84,12 @@ struct CompressArgs {
     /// 比率约 +0.5–2%，压缩更快；适合吞吐优先、可接受轻微体积损失的场景。
     #[arg(long)]
     fast: bool,
+    /// 极限比率：把 LZMA 纳入默认候选集（最慢、最吃内存，列式数据比率最优）。
+    /// 默认关闭——仅用便宜编码器，速度/内存友好。实测去 LZMA：mouse 10.4→3.2s、
+    /// 内存 886→504MB，vcf/bam/orf 比率代价 ≤2.1%（见 docs/GRZ_PROMPT.md）。
+    /// 仅当需要 LZMA 才能拿到的比率（如 mouse SEQ）时才开此档。
+    #[arg(long)]
+    max_ratio: bool,
     /// 保留原 .gz 文件字节（仅 .gz 输入）：整个原始文件直接入容器，解压还原为
     /// **原文件本身（逐字节一致，文件 md5 不变）**。代价：比率明显下降
     /// （gz 字节流对通用压缩器近不可压，实测约 +131%）——默认列式路径比率更好，
@@ -300,9 +306,12 @@ fn pick_format(
             Ok((codec, InputKind::Plain))
         }
         "bam" => {
+            // 无外部参考 → 数据自建参考（self-ref）默认：= genozip REF_INTERNAL 的默认行为。
+            // 实测重复率全区间赢（rep.bam 2.87 reads/pos 总 −5.4%；稀疏合成 1.00 reads/pos −5.6%），
+            // 机制 = ASCII 模板 + LZMA 跨模板重叠 ≈ 隐式压实，对重复率不敏感，故无需模式选择。
             let codec: Box<dyn FormatCodec> = match reference {
                 Some(r) => Box::new(bam::BamWithRef::new(r.clone())),
-                None => Box::new(bam::Bam),
+                None => Box::new(bam::BamSelfRef),
             };
             Ok((codec, InputKind::Bam))
         }
@@ -542,6 +551,7 @@ fn cmd_compress(a: &CompressArgs, quiet: bool, show_progress: bool) -> anyhow::R
         reference: reference.clone(),
         embed_reference: embed,
         fast,
+        max_ratio: a.max_ratio,
     };
 
     let out_path = match &a.output {
@@ -929,7 +939,7 @@ fn cmd_info(a: &InfoArgs, show_progress: bool) -> anyhow::Result<()> {
     println!("Factor          : {:.2}x", m.ratio);
     println!("File checksum   : {:016x}", m.file_checksum);
     if !m.section_breakdown.is_empty() {
-        println!("\n首个 VBlock 的 Section 分解 (kind / codec / compressor / recon / comp):");
+        println!("\n全 VBlock 聚合 Section 尺寸 (kind / codec* / compressor* / recon合计 / comp合计；*codec取首现代表):");
         for (kind, codec, comp, recon, csize) in &m.section_breakdown {
             println!("  #{kind}  {codec:<8} {comp:<7} {recon:>10} -> {csize:>10}");
         }
@@ -1021,6 +1031,7 @@ fn cmd_compress_paired(a: &CompressArgs, quiet: bool, show_progress: bool) -> Re
         reference: None,
         embed_reference: false,
         fast,
+        max_ratio: a.max_ratio,
     };
     let out_path = match &a.output {
         Some(p) => p.clone(),

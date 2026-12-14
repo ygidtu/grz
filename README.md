@@ -135,6 +135,7 @@ grz verify sample.art.grz -r ref.fa
 ```
 
 ### 参考差分编码（ART / FASTQ-REF）与 gpos
+- **BAM 默认 = 数据自建参考（self-ref）**：无 `-r` 时 BAM 走"逐 VBlock 首读模板库 + 逐读差分"（**无需外部基因组**；解压自动识别、零参数）——= genozip REF_INTERNAL 的默认行为。rep.bam 实测总 −5.4%、序列 −14.5%；稀疏合成（1.00 reads/pos）−5.6%。`-r` 切外部参考 ART 差分（下）。
 - **gpos**：BAM 的 `POS/REFID/NEXT_POS` 列用 zigzag-varint 前向差分（相邻坐标差很小），显著压缩。
 - **ART（BAM/SAM）**：提供 `-r ref.fa`（外部参考）时，**BAM/SAM** 的 `SEQ` 只存“与参考的错配 + 插入/软剪碱基”，解压时用参考重建。参考以 `xxh3` 摘要绑定到容器（**默认不内嵌参考本体**，避免容器膨胀），用错/缺参考会报错（退出码 2）。实测（读段取自参考的 20k×100bp）：BAM 3.01x → **3.28x**；SAM 6.69x → **38.6x**（SEQ 段压缩后 −99.7%），且原始字节级还原。
 - **FASTQ 参考比对存位置（`FastqWithRef`）**：同一 `-r` 对 FASTQ 生效——内置 minimizer 比对器（K=20/W=8/步长4，排序数组索引 + 重复过滤；mm10 索引 38s/8.2GB）把 reads 对齐到参考，对齐成功的读 `SEQ` 段只存"位置 + 错配列表"，未对齐/含 indel/剪接的读记录级回退字面存储（flag 自描述，无损不依赖对齐质量）。解压同样需 `-r`（或压缩时 `-R` 内嵌）。实测（单端，md5 对账通过）：
@@ -186,26 +187,26 @@ let back = pbwt::decode_pbwt(&enc);                // 还原矩阵
 - 缺失 `.`：`MissingPolicy::Fill(d)` 填充默认等位基因，或 `Sentinel` 用哨兵值参与排序。
 - 多倍体取前两个等位基因（本项目限制，已在文档注明）。
 
-## 性能（本机 Linux x86_64, 8 线程，详见 [`docs/PERF_REPORT.md`](docs/PERF_REPORT.md)）
-| 格式 | 压缩率 | 压缩吞吐 | 解压吞吐 | 峰值RSS |
-|------|-------:|---------:|---------:|--------:|
-| VCF | 7.28x | ~21 MiB/s(auto)/~78(flate3) | ~65 MiB/s | 13–60 MB |
-| FASTQ | 2.31x | ~54 MiB/s | ~93 MiB/s | 61–94 MB |
-| SAM | 2.43x | ~23 MiB/s | ~68 MiB/s | 43–54 MB |
-| BAM | 2.03x(对原始) | ~16 MiB/s | ~17 MiB/s | 44–54 MB |
+## 性能与横评（现状基线）
 
-并行：矩阵构建 ≈2.9x；解析 1→8 线程 ≈2.6x（亚线性，受分配/带宽限制）。流式处理使峰值内存与文件大小解耦（≈`threads×vblock_bytes`）。
+> `scripts/bench/cross_eval.sh` 实测（32t、`cross_eval_baseline.csv`）；全表/机制归因/勘误见 [`docs/EVALUATION.md`](docs/EVALUATION.md)；计划与验收见 [`docs/GRZ_TASK_PLAN.md`](docs/GRZ_TASK_PLAN.md)。
 
-**解压并行化 + libdeflate gzip**：`decompress_parallel` 并行解码 VBlock + 并行 gzip（multi-member，gzip 后端用 **libdeflate**）。真实 808MB FASTQ 容器（明文 6.6GB）实测：串行(miniz) 517s → 并行(miniz) 173s → **并行(libdeflate) 60s**（level 6，端到端 **8.6×**）；level 1 时 34s → 30s。纯解码吞吐 152 → 433 MiB/s。输出 gzip 可被 `gunzip`/`zcat` 正常读取，明文与串行字节级一致。
+| 数据集 | grz | genozip | gtz | xz | grz vs 最优 |
+|---|---:|---:|---:|---:|---:|
+| mouse_rnaseq (FASTQ 66MB) | **7.87** | 7.76 | 7.60 | 7.65 | **0（grz 即最优）** |
+| orf (FASTQ 134MB) | 21.39 | 22.84 | **23.31** | 20.63 | −8.2% |
+| rep.bam (BAM, BGZF 17MB) | 2.33 | **2.87** | — | 1.01 | −18.8% |
+| bp_1m (VCF 69MB) | 41.55 | **53.05** | 18.49 | 18.54 | −21.7% |
 
-**压缩器扩展（选项2/4）**：`--compressor` 新增 `zstd`（内含 FSE/tANS + HUF 熵编码），`flate` 后端换 **libdeflate**（raw deflate，输出仍由 flate2 解压，向后兼容）。真实 31 MB FASTQ（level 6）单流对比：Flate(libdeflate) 36 MiB/s 压缩 / 171 MiB/s 解压 / 6.46x；**Zstd 25 MiB/s 压缩 / 562 MiB/s 解压 / 6.61x**；Brotli 6.9 / 141 / 7.42x；Lz4 324 / 731 / 3.62x。容器级 `--compressor zstd` 33 MB FASTQ → **8.36x**（vs flate 7.92x），解压 0.27 s。`auto` 已纳入 zstd 择优。
-
-> “与原版 Genozip 相当”的相对指标需授权 Genozip 基线才能测得；本仓库提供可复现的**绝对**指标与 A/B 方法学（`scripts/`）。
+**速度**（压缩墙钟 grz/genozip）：mouse 5.6× · orf 2.6× · vcf 1.7× · bam 1.24×——**速度 + 比率双 P0**。
+**内存**：grz BAM 低（全文件 ~9GB vs genozip 106GB）、FASTQ 高（全候选评估各候选持副本）；流式使峰值内存 ≈ `threads×vblock_bytes`。
+**解压**：`decompress_parallel`（rayon 并行 VBlock + libdeflate multi-member gzip；808MB FASTQ 实测串行 517s → 并行 60s，**8.6×**，纯解码 152→433 MiB/s）。
+**压缩后端**：`--compressor` stored/flate(libdeflate)/brotli/lz4/zstd/lzma/bzip2/bsc（libbsc 上下文混合，仅 QUAL/TAGS）；`auto` 逐段择优。
 
 ## 压缩率横评（同一份真实数据，各工具同级或最强档）
 
 样本：ORF 靶向测序 R1 **40 万条 reads，明文 134,400,000 字节（128.2 MiB）**；全部工具压同一份明文，单文件、单线程（grz/pigz 除外）。
-所有数字为本机实测（128 核 Linux，2026-12）；genozip 因需在线激活无法本机运行，只引用其官方宣称并注明。
+所有数字为本机实测（128 核 Linux，2026-12）；genozip 可本机运行（cross_eval 基线入库），最新全表见 [`docs/EVALUATION.md`](docs/EVALUATION.md)。
 
 ### 单文件对比（R1）
 
@@ -220,7 +221,7 @@ let back = pbwt::decode_pbwt(&enc);                // 还原矩阵
 | brotli | -q 11（强） | 6.30 | 20.35x |
 | xz | -6 | 6.75 | 18.99x |
 | xz | -9e（强） | **5.75** | **22.27x** |
-| **grz** | auto | 6.17 | 20.79x |
+| **grz** | auto | 5.99 | 21.39x |
 | **grz** | --fast | 6.29 | 20.36x |
 | **GTZ 3.0**（Genetalks，已停运） | 默认 | **5.50** | **23.31x** |
 
@@ -234,7 +235,7 @@ let back = pbwt::decode_pbwt(&enc);                // 还原矩阵
 
 ### 结论（诚实记录）
 
-- **grz auto 已追平 xz -9e 的量级**：6.17 vs 5.75 MiB（差 7.3%），而压缩快约 20×（8.8s/32 线程 vs 188s 单线程）、解压快一个数量级。极限比率冷归档仍可选 xz -9e，但日常场景 grz 已够用。
+- **grz auto 已追平 xz -9e 的量级**：5.99 vs 5.75 MiB（差 4%），而压缩快约 20×（8.8s/32 线程 vs 188s 单线程）、解压快一个数量级。极限比率冷归档仍可选 xz -9e，但日常场景 grz 已够用。
 - **GTZ 3.0 无参考比率互有胜负、数据相关**：ORF 数据 GTZ 好 12%（23.3x vs 20.8x）、ATAC 好 9.3%、mouse RNA-seq 仅好 1.7%；但 wgs_aviti（Element AVITI 新测序仪）grz 反超 **2.1×**（GTZ 2020 年版对新平台数据水土不服）。GTZ 也有 FASTQ 参考模式（`--ref`，默认打包参考、自包含）——mouse × mm10 实测 GTZ 7.29 MiB vs grz 5.37 MiB，**grz 参考模式好 26.3%**（见 EVALUATION.md §3b）。GTZ 的历史价值在下游生态（STAR/hisat2/bwa 直读 .gtz），已随公司停运不可得。
 - **本数据上 `--paired` 联合编码暂不敌 R1/R2 各自独立**（15.84 vs 15.32 MiB）：bzip2/LZMA 列式压缩变强后，联合编码的 mate 窗口开销不再划算——联合编码路径待重新评估。
 - **genozip 官方宣称 2–5x better than gzip**（GitHub README/作者 seqanswers 回复/ABACBS 报告）；本数据上 grz 对 gzip -6 为 1.85×（20.79x vs 11.24x），在其宣称区间内。
@@ -250,13 +251,13 @@ let back = pbwt::decode_pbwt(&enc);                // 还原矩阵
 | **grz** | auto + `-r`（ART 差分 + 64MB VBlock 档） | 10.11 GiB | 2.09x | 7:01（32 线程） | 30 GB* |
 | samtools 1.25 | `view -C`（默认 CRAM） | 12.92 GiB | 1.64x | 6:48（16 线程） | 1.0 GB |
 
-\* grz 内存已修复：现默认 16MB VBlock 档 ~9 GB（比率约 −1.5%）；该次运行用 64MB 档。
+\* grz 内存已修复：现默认 16MB VBlock 档 ~9 GB（比率约 −1.5%）；该次运行用 64MB 档。grz 行为 self-ref 前的 ART 档——self-ref 现为默认无参考模式，全文件尚未按 self-ref 重跑。
 
 **诚实结论**：grz 比 CRAM 小 21.8%（解压经内容 md5 自动对账，逐字节无损），但 **genozip 无参考模式两者都赢**（比 grz 小 16.5%、比 CRAM 小 34.7%），且快 93×（vs grz）、自带无损自检。grz 的差异化在自主可控（纯 Rust）、审计链、内存可控（genozip 峰值 106GB）与压缩速度改进空间。详见 `docs/EVALUATION.md` §4/§8。
 
 ## 测试与数据
 ```bash
-cargo test                                   # 56 项：单元/集成/属性/并行=串行/损坏检测/端到端
+cargo test                                   # 149 项：单元/集成/属性/并行=串行/损坏检测/端到端
 cargo run --release --example gen_data -- /tmp/data 20261014   # 可复现样本生成
 ./scripts/perf_report.sh /tmp/perf 8         # 一键端到端性能报告
 ./scripts/bench.sh --quick                   # criterion

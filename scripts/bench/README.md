@@ -55,8 +55,43 @@ MODES=fastq_noref,fastq_ref,bam    # 子集
 | orf | .bench/orf_1.fq.gz | FASTQ | 128.2MB | —（待用户提供 ORF 文库） |
 | rep_bam | genozip-official/bench/rep.bam | BAM | 17.0MB | GRCh38.p14 |
 | full_bam | ../SRX25620975.bam | BAM | 22.7GB | GRCh38.p14（--full-only，慎用） |
+| vcf_1m | .bench/vcf_1m.vcf | VCF | 60.5MB | —（无参考模式） |
 
 数据集文件从 `genozip-rs/.bench/` 符号链接/复制（路径见 datasets.conf）。
+
+## --fair：正式公平对比（grz vs genozip）
+
+双向计时 + 多轮中位数 + 交替执行，用于对外报告与阶段总结；门禁路径
+（--gate/--save-baseline）行为不受影响。
+
+- **档位对齐**：`default↔default`、`fast↔grz --fast / genozip --fast`、
+  `best↔grz --max-ratio / genozip --best`——两工具都无数字档位，按语义配对；
+- **测量**：`/usr/bin/time -v` → user/sys CPU + 峰值 RSS；wall 用 date 包裹；
+  压缩与解压分别独立计时（解压输出口径：FASTQ/BAM 两工具各自还原
+  gz/BGZF 对称，VCF 用 grz `-p` 对齐 genozip 的纯文本还原）；
+- **轮次**：warm-up 1 轮（round=0，不入统计）+ 计时轮（default 5 轮、
+  fast/best 3 轮，`BENCH_FAIR_ROUNDS`/`BENCH_FAIR_ROUNDS_ALT` 可调）；
+  同一轮内两工具交替执行（奇数轮 grz 先、偶数轮反序），抵消负载漂移；
+- **统计**：中位数 [min–max]；% 差异 = grz 相对 genozip（正 = 更慢/更耗
+  内存/更大；比率行正 = grz 更好）；
+- **完好性**：末轮产物解压后与原明文 md5 对账（FASTQ gunzip 归一、
+  BAM 走 samtools view 记录流、VCF 直比）；
+- **genozip 压缩带 `--no-test`**：计时与验证分离（grz 默认亦不解压自检）；
+- **无硬性内存上限**：同机运行、实测峰值 RSS（硬上限会造成不对称的
+  分配失败伪影，故不设限、只测量）。
+
+```bash
+./bench.sh --fair                                    # 全量：6 数据集 × 3 档位对
+FAIR_DATASETS=mouse_rnaseq ./bench.sh --fair         # 子集
+FAIR_MODES=default ./bench.sh --fair                 # 只跑默认档
+```
+
+输出 `results/runs/<ts>/`：`results_fair.csv`（每次运行原始行）、
+`summary_fair.md`（汇总）、`manifest.txt`（环境/版本/数据集 md5/负载）、
+`work/timings/`（逐运行 `/usr/bin/time -v` 日志）。
+
+注：`vcf_1m` 为原 `bp_1m.vcf` 的等价替代（p1_NA12878_sub.vcf.gz 头部 +
+前 100 万变异行，明文 60,470,190 B；原文件已随 /tmp 清理丢失）。
 
 ## 完好性验证协议（按工具）
 

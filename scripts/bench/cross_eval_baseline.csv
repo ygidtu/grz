@@ -1,0 +1,17 @@
+tool,dataset,format,plain_bytes,comp_bytes,ratio,wall_s,wall_std,mem_mib,mem_std,integrity
+genozip,bp1m_vcf,vcf,69062721,1301378,53.069,4.38,0.84,992.7,10.8,PASS
+genozip,mouse_rnaseq,fastq,66377790,8556164,7.758,2.95,0.12,479.4,4.2,PASS
+genozip,orf,fastq,134400000,5884156,22.841,4.08,0.13,707.1,14.3,PASS
+genozip,rep_bam,bam,17036181,5912843,2.881,7.53,0.82,2738.5,9.8,PASS
+grz,bp1m_vcf,vcf,69062721,1403089,49.222,7.15,0.32,934.7,44.0,PASS
+grz,mouse_rnaseq,fastq,66377790,8439582,7.865,11.33,1.64,858.9,14.6,PASS
+grz,orf,fastq,134400000,6284064,21.387,10.21,1.32,1630.9,20.7,PASS
+grz,rep_bam,bam,17036181,6644918,2.564,7.35,1.83,2090.0,29.5,PASS
+gtz,bp1m_vcf,vcf,69062721,3735339,18.489,27.95,3.70,421.7,0.5,PASS
+gtz,mouse_rnaseq,fastq,66377790,8732646,7.601,6.69,1.34,136.9,0.6,PASS
+gtz,orf,fastq,134400000,5766595,23.307,11.00,0.72,260.4,0.5,PASS
+gtz,rep_bam,bam,0,0,0,0,0,0,0,SKIP-gtz-bam-needs-ref
+xz,bp1m_vcf,vcf,69062721,3724268,18.544,32.52,1.84,652.0,1.7,PASS
+xz,mouse_rnaseq,fastq,66377790,8673328,7.653,76.52,3.92,639.8,2.1,PASS
+xz,orf,fastq,134400000,6516276,20.625,56.88,0.41,742.4,1.1,PASS
+xz,rep_bam,bam,17036181,16859228,1.010,10.90,4.59,243.4,0.6,PASS

@@ -29,6 +29,7 @@ fn opts(vblock_bytes: usize) -> CompressOptions {
         reference: None,
         embed_reference: false,
         fast: false,
+        max_ratio: false,
     }
 }
 

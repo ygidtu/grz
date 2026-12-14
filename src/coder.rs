@@ -3,7 +3,10 @@
 //! 这一层在通用压缩器之前运行，把同类型数据变换成更利于压缩的形态：
 //! - `Raw`      : 恒等变换（保底，保证一定可逆）。
 //! - `Delta`    : 逐字节差分（QUAL 的 ASCII 常相邻接近 → 差分后多为小值）。
-//! - `Acgt2bit` : 仅当全部字符属于 {A,C,G,T} 时做 2-bit 打包（SEQ 的字母表压缩）。
+//! - `Acgt2bit` : SEQ 碱基的 2-bit 打包。纯 ACGT 走旧格式；含少量异常
+//!   （N/小写等，占比 ≤5%）时走 CODEC_ACGT 等价格式：2-bit 主段（LSB-first）
+//!   + 等长异常流（ACGT→0、acgt→1、其他→原字符），对应 genozip `codec_acgt.c`
+//!   的 NONREF/NONREF_X 双段语义。
 //!
 //! 注意：这些都是**自研的简化实现**，只借鉴“先做字段级可逆变换、再通用压缩”的思想，
 //! 不与 genozip 的真实编码字节兼容。
@@ -46,13 +49,46 @@ impl Codec {
         !data.is_empty() && data.windows(2).all(|w| w[0] == w[1])
     }
 
+    /// Acgt2bit 判据（CODEC_ACGT 的域约束复刻）：
+    /// 1. 域门——异常字节只允许 DNA 字母表（genozip `_acgt_encode` 表域：
+    ///    IUPAC 简并码 N/R/Y/S/W/K/M/B/D/H/V/U 及小写）。二进制字节一律不合格：
+    ///    异常流的标记值 0/1 会与原始字节 0x00/0x01 冲突（genozip 靠调用方
+    ///    “仅 DNA 字符”的前置验证规避，grz 在判据里显式兜底）。
+    /// 2. 占比门——异常 ≤5%（mouse 实测 30M 碱基仅 139 个 N，异常流开销可忽略；
+    ///    异常过多时打包收益消失，回退 Raw 让压缩器直接处理）。
+    #[inline]
+    fn acgt_worth_packing(data: &[u8]) -> bool {
+        if data.is_empty() {
+            return false;
+        }
+        let mut exc = 0usize;
+        for &b in data {
+            if matches!(b, b'A' | b'C' | b'G' | b'T' | b'a' | b'c' | b'g' | b't') {
+                continue;
+            }
+            if !matches!(
+                b,
+                b'N' | b'n' | b'R' | b'r' | b'Y' | b'y' | b'S' | b's' | b'W' | b'w' | b'K'
+                | b'k' | b'M' | b'm' | b'B' | b'b' | b'D' | b'd' | b'H' | b'h' | b'V' | b'v'
+                | b'U' | b'u'
+            ) {
+                return false;
+            }
+            exc += 1;
+            if exc * 20 > data.len() {
+                return false;
+            }
+        }
+        true
+    }
+
     /// 根据数据内容自动挑选最合适的编码（类似 genozip 的 assign_best_codec）。
     pub fn pick(data: &[u8]) -> Codec {
         // 全同字节（如整段同一碱基/同一质量档）→ 2 字节表示，优于任何字母表打包。
         if Self::is_monochar(data) {
             return Codec::Monochar;
         }
-        if !data.is_empty() && data.iter().all(|&b| matches!(b, b'A' | b'C' | b'G' | b'T')) {
+        if Self::acgt_worth_packing(data) {
             return Codec::Acgt2bit;
         }
         // 质量类数据（可打印 ASCII、取值集中在少数几档）→ fqz 码本通常优于差分。
@@ -79,7 +115,9 @@ impl Codec {
                 Ok(out)
             }
             Codec::Acgt2bit => {
-                // 首字节为标志：1=已打包，0=回退原始（防御性，保证可逆）。
+                // 首字节为标志：1=旧格式纯 ACGT 打包（MSB-first）；
+                // 2=CODEC_ACGT 等价格式（LSB-first 主段 + 等长异常流）；
+                // 0=回退原始（防御性，保证可逆）。
                 if data.iter().all(|&b| matches!(b, b'A' | b'C' | b'G' | b'T')) {
                     let mut out = Vec::with_capacity(1 + data.len().div_ceil(4));
                     out.push(1);
@@ -103,6 +141,45 @@ impl Codec {
                     if nbits > 0 {
                         // 末尾不足 8 位，左对齐补齐，解码时按 recon_len 截断。
                         out.push(acc << (8 - nbits));
+                    }
+                    Ok(out)
+                } else if Self::acgt_worth_packing(data) {
+                    // CODEC_ACGT 等价（codec_acgt.c codec_acgt_compress）：
+                    // 主段——碱基 2-bit 打包，A/a→0、C/c→1、G/g→2、T/t→3、其他→0
+                    // （非 ACGT 的打包值无意义，解码时由异常流覆盖）；
+                    // 位序 LSB-first（genozip LTEN：保持碱基顺序，比率约 +2%）。
+                    // 异常流——与原数据等长逐位对应：ACGT→0、acgt→1（小写标记）、
+                    // 其他字符原样存放（N、IUPAC 等），随主段一起进压缩器。
+                    let mut out = Vec::with_capacity(1 + data.len() / 4 + data.len());
+                    out.push(2);
+                    let mut acc = 0u8;
+                    let mut nbits = 0u32;
+                    for &b in data {
+                        let v: u8 = match b {
+                            b'A' | b'a' => 0,
+                            b'C' | b'c' => 1,
+                            b'G' | b'g' => 2,
+                            b'T' | b't' => 3,
+                            _ => 0,
+                        };
+                        acc |= v << nbits;
+                        nbits += 2;
+                        if nbits == 8 {
+                            out.push(acc);
+                            acc = 0;
+                            nbits = 0;
+                        }
+                    }
+                    if nbits > 0 {
+                        // 末尾不足 8 位零补齐，解码时按 recon_len 截断。
+                        out.push(acc);
+                    }
+                    for &b in data {
+                        out.push(match b {
+                            b'A' | b'C' | b'G' | b'T' => 0,
+                            b'a' | b'c' | b'g' | b't' => 1,
+                            other => other,
+                        });
                     }
                     Ok(out)
                 } else {
@@ -165,6 +242,36 @@ impl Codec {
                                 "Acgt2bit 还原长度不符: 期望 {recon_len}, 实际 {}",
                                 out.len()
                             )));
+                        }
+                        Ok(out)
+                    }
+                    2 => {
+                        // flag 2：CODEC_ACGT 等价格式还原（见 encode 侧注释）。
+                        // 布局：[2][2bit 主段 ceil(recon_len/4) 字节][等长异常流 recon_len 字节]。
+                        const LUT: [u8; 4] = *b"ACGT";
+                        let need = recon_len.div_ceil(4);
+                        if buf.len() < 1 + need {
+                            return Err(GzError::Codec("Acgt2bit 异常流数据不完整".into()));
+                        }
+                        let packed = &buf[1..1 + need];
+                        let exc = &buf[1 + need..];
+                        if exc.len() != recon_len {
+                            return Err(GzError::Codec(format!(
+                                "Acgt2bit 异常流长度不符: 期望 {recon_len}, 实际 {}",
+                                exc.len()
+                            )));
+                        }
+                        let mut out = Vec::with_capacity(recon_len);
+                        for i in 0..recon_len {
+                            // LSB-first：第 i 个碱基在主段的第 i*2 位起。
+                            let v = (packed[i / 4] >> ((i % 4) * 2)) & 0x3;
+                            let mut c = LUT[v as usize];
+                            match exc[i] {
+                                0 => {}
+                                1 => c = c.to_ascii_lowercase(),
+                                other => c = other,
+                            }
+                            out.push(c);
                         }
                         Ok(out)
                     }
@@ -331,8 +438,71 @@ mod tests {
 
     #[test]
     fn acgt_fallback_when_non_acgt() {
-        // 含 N 时 pick 不会选 Acgt2bit，但即便手动调用也应可逆（走回退分支）。
+        // 异常占比 >5% 时 pick 不会选 Acgt2bit，但即便手动调用也应可逆（走回退分支）。
         rt(Codec::Acgt2bit, b"ACGTNACGT");
+    }
+
+    #[test]
+    fn acgt2bit_exception_stream_roundtrip() {
+        // CODEC_ACGT 等价格式（flag 2）：稀疏 N/小写/IUPAC 混合。
+        let mut s: Vec<u8> = b"ACGT".iter().cycle().take(200).copied().collect();
+        s[10] = b'N';
+        s[50] = b'n';
+        s[99] = b'a';
+        s[199] = b'R';
+        let enc = Codec::Acgt2bit.encode(&s).unwrap();
+        assert_eq!(enc[0], 2, "异常 ≤5% 应走 flag-2 异常流路径");
+        let dec = Codec::Acgt2bit.decode(&enc, s.len()).unwrap();
+        assert_eq!(dec, s);
+        // 全小写 → 也走异常流（全 1），往返一致
+        let lower = b"acgtacgtacgt";
+        let enc = Codec::Acgt2bit.encode(lower).unwrap();
+        assert_eq!(enc[0], 2);
+        assert_eq!(Codec::Acgt2bit.decode(&enc, lower.len()).unwrap(), lower);
+        // 非 4 倍数长度（主段末尾零补齐路径）
+        let odd = b"ACGTNACG";
+        let enc = Codec::Acgt2bit.encode(odd).unwrap();
+        assert_eq!(Codec::Acgt2bit.decode(&enc, odd.len()).unwrap(), odd);
+    }
+
+    #[test]
+    fn pick_accepts_sparse_exceptions() {
+        // 异常 ≤5%：pick 选 Acgt2bit（mouse 场景：30M 碱基仅 139 个 N）。
+        let mut s: Vec<u8> = b"ACGT".iter().cycle().take(1000).copied().collect();
+        s[500] = b'N';
+        assert_eq!(Codec::pick(&s), Codec::Acgt2bit);
+        // 异常 >5%：不选 Acgt2bit
+        let mut t: Vec<u8> = b"ACGT".iter().cycle().take(100).copied().collect();
+        for x in t.iter_mut().take(10) {
+            *x = b'N';
+        }
+        assert_ne!(Codec::pick(&t), Codec::Acgt2bit);
+    }
+
+    #[test]
+    fn pick_rejects_binary_sections() {
+        // 域门回归（paired R2 SEQ 段实测踩坑）：二进制结构段即使碱基占比 >95%
+        // 也不得进 Acgt2bit——异常流标记值 0/1 与原始字节 0x00/0x01 冲突会有损。
+        // 形态：[0x02 flag][每记录 0x00 kind + varint(len) + bases]×N。
+        let mut s = vec![0x02u8];
+        for i in 0..3000 {
+            s.push(0x00);
+            s.push(80);
+            for j in 0..80 {
+                s.push(b"ACGT"[(i + j) % 4]);
+            }
+        }
+        assert_ne!(Codec::pick(&s), Codec::Acgt2bit);
+        // 0x01 字节同样拒绝
+        let mut u: Vec<u8> = b"ACGTACGTACGTX".to_vec();
+        u[10] = 0x01;
+        assert_ne!(Codec::pick(&u), Codec::Acgt2bit);
+        // IUPAC 简并码（genozip _acgt_encode 表域）允许
+        let mut v: Vec<u8> = b"ACGT".iter().cycle().take(1000).copied().collect();
+        v[100] = b'R';
+        v[200] = b'n';
+        assert_eq!(Codec::pick(&v), Codec::Acgt2bit);
+        rt(Codec::Acgt2bit, &v);
     }
 
     #[test]
@@ -417,6 +587,7 @@ mod tests {
             reference: None,
             embed_reference: false,
             fast: false,
+            max_ratio: false,
         };
         let c = container::compress(&raw, &Fastq, &opts).unwrap();
         assert_eq!(container::decompress(&c).unwrap(), raw);

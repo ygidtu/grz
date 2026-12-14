@@ -12,8 +12,8 @@ HEADER | VBLOCK* | FOOTER
 | 字段 | 类型 | 说明 |
 |------|------|------|
 | magic | char[4] | `GRNZ` |
-| format_version | u16 | 容器格式版本（当前 2） |
-| format_id | u8 | 1=FASTQ, 2=SAM, 3=BAM, 4=VCF |
+| format_version | u16 | 容器格式版本（当前 3） |
+| format_id | u8 | 1=FASTQ, 2=SAM, 3=BAM, 4=VCF, 5=RAW（`--keep-original-gz` 原字节直通） |
 | flags | u16 | 保留（当前 0） |
 | vblock_bytes | u32 | 每个 VBlock 目标未压缩字节数 |
 | codec_version | u16 | 编码层版本（当前 1） |
@@ -39,8 +39,8 @@ HEADER | VBLOCK* | FOOTER
 | 字段 | 类型 | 说明 |
 |------|------|------|
 | kind | u8 | 段类型（见各格式） |
-| codec | u8 | 0=raw, 1=delta, 2=acgt2bit（字段级可逆变换） |
-| compressor | u8 | 0=stored, 1=flate, 2=brotli, 3=lz4, 4=zstd（通用块压缩） |
+| codec | u8 | 0=raw, 1=delta, 2=acgt2bit, 3=fqz（质量码本）, 4=monochar（字段级可逆变换） |
+| compressor | u8 | 0=stored, 1=flate, 2=brotli, 3=lz4, 4=zstd, 5=lzma, 6=bzip2, 7=bsc（通用块压缩；**bsc=libbsc 上下文混合，含该段的 .grz 必须由启用 libbsc 的构建解压**，纯 Rust 构建只读 id 0–6） |
 | recon_len | u32 | 变换前字节数（供 acgt2bit 还原尾部） |
 | comp_len | u32 | 压缩后 payload 字节数 |
 | crc32 | u32 | 覆盖压缩后的 payload（容器完整性） |
@@ -69,13 +69,19 @@ HEADER | VBLOCK* | FOOTER
 | digest | u64 |
 
 ## 5. 各格式 Section 类型
-- **FASTQ**：`QNAME_LEN=1, QNAME=2, SEQ_LEN=3, SEQ=4, QUAL=5`
+- **FASTQ**：`QNAME_LEN=1, QNAME=2, SEQ_LEN=3, SEQ=4, QUAL=5`。`QNAME`/`SEQ` 段带自描述首字节 flag：名字模板 0x01（定宽）/0x03（变宽 token）、paired mate 引用 0x02、参考模式 LITERAL/REF/SPLIT——与旧布局并存、按 flag 分派。
 - **SAM**：`HEADER=30, QNAME=31, FLAG=32, RNAME=33, POS=34, MAPQ=35, CIGAR=36, RNEXT=37, PNEXT=38, TLEN=39, SEQ=40, QUAL=41, TAGS=42`
-- **BAM**：`HEADER=50, READ_NAME=51, FLAG=52, REFID=53, POS=54, MAPQ=55, BIN=56, NEXT_REF=57, NEXT_POS=58, TLEN=59, CIGAR=60, SEQ=61, QUAL=62, TAGS=63, SEQ_PAD=64`
-  - `REFID/POS/NEXT_POS` 采用 **gpos 差分**：`varint(count) ++ zigzag-varint(delta_i)*`（相邻坐标差很小）。
-  - `SEQ` 默认存 ASCII 碱基；`SEQ_PAD` 存每条记录 4-bit 打包末字节的低 4 位填充，保证**原始 BAM 字节级**还原。
-  - 启用参考（ART）时，`SEQ` 段改为差分 blob：`mode(1B)`；`mode=1`：`varint(l_seq), pad(1B), varint(nmis), (varint(idx), base)*`（只存与参考的错配/插入）；`mode=0`：`varint(l_seq), ascii, pad`（不可比对时回退）。解压需同一参考（头部存 `ref_present`+`ref_digest`）。
-- **VCF**：`HEADER=10, CHROM=11, POS=12, ID=13, REF=14, ALT=15, QUAL=16, FILTER=17, INFO=18, FORMAT=19, SAMPLES=20`
+- **BAM**：`HEADER=50, READ_NAME=51, FLAG=52, REFID=53, POS=54, MAPQ=55, BIN=56, NEXT_REF=57, NEXT_POS=58, TLEN=59, CIGAR=60, SEQ=61, QUAL=62, TAGS=63, SEQ_PAD=64, SEQ_PACKED=65, READ_NAME_TMPL=66, SEQ_TMPL=67, NEXT_POS_MATE=68`
+  - `REFID/POS` 采用 **gpos 差分**：`varint(count) ++ zigzag-varint(delta_i)*`（相邻坐标差很小）。
+  - `NEXT_POS` 二选一（编码端 lzma-6 压后取小）：`NEXT_POS`(58) 同上列差分；`NEXT_POS_MATE`(68) 存 **mate offset** `varint(count) ++ zigzag-varint(npos_i − pos_i)*`，解码端用 POS 列重建（paired 数据 mate 位置与自身强相关，rep.bam 实测 220K→80K）。老文件只有 58，按段类型分派兼容。
+  - `SEQ_PAD` 存每条记录 4-bit 打包末字节的低 4 位填充，保证**原始 BAM 字节级**还原。
+  - **SEQ 存储三态**（解压端 `bam_reconstruct` 按段存在与否分派，无需 flag/参考）：
+    - **数据自建参考（默认，无 `-r`）**：`SEQ_TMPL`(参考图：逐位点覆盖读**多数票共识**碱基，平票取小 nibble；ASCII 列式、首现序) + `SEQ`(per-record blob：`SR_LIT[0]` / `SR_MATCH[1]` / `SR_DELTA[2][varint nmis][(varint idx, base)*]`) + `SEQ_PACKED`(扁平流：unmapped + 长度不符序列，4bit)。解码端按 (flag,ref_id,pos) 首现次序重建参考索引。共识参考洗掉测序错误（first-wins 单读样本被错误污染；rep.bam 实测 blob 失配 525K→127K）。机制 = genozip REF_INTERNAL 同源（数据自建参考、无需外部基因组）。
+    - **ART（`-r` 外部参考）**：`SEQ` = 差分 blob：`mode(1B)`；`mode=1`：`varint(l_seq), pad(1B), varint(nmis), (varint(idx), base)*`（只存与参考的错配/插入）；`mode=0`：`varint(l_seq), ascii, pad`（不可比对时回退）。解压需同一参考（头部存 `ref_present`+`ref_digest`）。
+    - **旧文件**：`SEQ_PACKED`（4bit 全序列、无参考）或 `SEQ`（ASCII），按分派读。
+  - `READ_NAME_TMPL`=66：读名变宽 token 模板编码（与旧 `READ_NAME`=51 pack_columns 并存，按存在与否分派）。
+- **VCF**：`HEADER=10, CHROM=11, POS=12, ID=13, REF=14, ALT=15, QUAL=16, FILTER=17, INFO=18, FORMAT=19, SAMPLES=20, POS_DELTA=21`
+  - `POS_DELTA`(21)：POS 数值差值编码 `varint(n) + zigzag(pos[0]) + zigzag(pos[i]−pos[i−1])*`，与文本 `POS`(12) 互斥、按存在与否分派（老文件照解）。十进制文本直存对连续/平滑坐标浪费大（bp_1m 实测 259,428 → 403）。非数值 POS（畸形行）/前导零回退文本列。
 
 列式段采用自定界编码：`varint(count) ++ varint(len_i)* ++ 拼接数据`（见 `parse::pack_columns`）。
 头部（HEADER 段）仅出现在首个 VBlock。

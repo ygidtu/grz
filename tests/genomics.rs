@@ -18,6 +18,7 @@ fn opts(vblock: usize) -> CompressOptions {
         reference: None,
         embed_reference: false,
         fast: false,
+        max_ratio: false,
     }
 }
 
@@ -166,6 +167,7 @@ fn corrupt_container_detected() {
             reference: None,
             embed_reference: false,
             fast: false,
+            max_ratio: false,
         },
     )
     .unwrap();
@@ -262,6 +264,7 @@ fn art_roundtrip_is_byte_exact_and_shrinks_seq() {
         reference: Some(reference.clone()),
         embed_reference: false,
         fast: false,
+        max_ratio: false,
     };
     let c_art = container::compress(&raw, &BamWithRef::new(reference.clone()), &opts_ref).unwrap();
     assert!(
@@ -291,6 +294,7 @@ fn art_decompress_requires_reference() {
         reference: Some(reference.clone()),
         embed_reference: false,
         fast: false,
+        max_ratio: false,
     };
     let c = container::compress(&raw, &BamWithRef::new(reference), &opts_ref).unwrap();
     // 不提供参考应报错
@@ -311,6 +315,7 @@ fn art_wrong_reference_detected() {
         reference: Some(reference.clone()),
         embed_reference: false,
         fast: false,
+        max_ratio: false,
     };
     let c = container::compress(&raw, &BamWithRef::new(reference), &opts_ref).unwrap();
     // 用不同参考解压 → 摘要不符
@@ -385,6 +390,7 @@ fn sam_art_roundtrip_byte_exact_and_shrinks_seq() {
         reference: Some(reference.clone()),
         embed_reference: false,
         fast: false,
+        max_ratio: false,
     };
     let c_art = container::compress(&sam, &SamWithRef::new(reference.clone()), &opts_ref).unwrap();
     assert!(
@@ -412,6 +418,7 @@ fn sam_art_decompress_requires_reference() {
         reference: Some(reference.clone()),
         embed_reference: false,
         fast: false,
+        max_ratio: false,
     };
     let c = container::compress(&sam, &SamWithRef::new(reference), &opts_ref).unwrap();
     assert!(container::decompress(&c).is_err()); // 无参考应报错
@@ -432,6 +439,7 @@ fn art_embed_reference_roundtrip_without_external() {
         reference: Some(reference.clone()),
         embed_reference: true,
         fast: false,
+        max_ratio: false,
     };
     let c = container::compress(&raw, &BamWithRef::new(reference), &opts_embed).unwrap();
     // decompress 传 None（无外部参考）应从内嵌 blob 自动构造并字节级还原

@@ -26,6 +26,10 @@ pub enum Compressor {
     /// `container::bsc_eligible`）。单线程（未启用 OpenMP），并行交给 rayon 跨 VBlock；
     /// `level` 被忽略（libbsc 用固定参数建模）。
     Bsc,
+    /// SEQ 专用模型（T2.3）：局部 order-k 上下文模型 + range 编码（商用熵阶段）。
+    /// 实测（rep.bam）：长程重复结构上局部上下文弱于 LZMA 匹配（交叉熵 1.85 vs 0.50 bits/碱基，
+    /// 见 dnamodel 模块与测量记录）；作为 SEQ_PACKED 候选参与择优，由管线逐文件裁决。
+    DnaCtx,
 }
 
 impl Compressor {
@@ -39,6 +43,7 @@ impl Compressor {
             Compressor::Lzma => 5,
             Compressor::Bzip2 => 6,
             Compressor::Bsc => 7,
+            Compressor::DnaCtx => 8,
         }
     }
 
@@ -52,6 +57,7 @@ impl Compressor {
             5 => Ok(Compressor::Lzma),
             6 => Ok(Compressor::Bzip2),
             7 => Ok(Compressor::Bsc),
+            8 => Ok(Compressor::DnaCtx),
             _ => Err(GzError::InvalidFile(format!("未知 compressor id={id}"))),
         }
     }
@@ -66,6 +72,7 @@ impl Compressor {
             "lzma" | "xz" => Ok(Compressor::Lzma),
             "bzip2" | "bz2" => Ok(Compressor::Bzip2),
             "bsc" | "libbsc" => Ok(Compressor::Bsc),
+            "dnactx" | "dna" => Ok(Compressor::DnaCtx),
             other => Err(GzError::Codec(format!("未知压缩器: {other}"))),
         }
     }
@@ -123,6 +130,8 @@ impl Compressor {
             }
             // libbsc：level 不入参（固定参数建模）；不可压时内部回退 store，只会更小不会失败。
             Compressor::Bsc => crate::bsc::compress(data),
+            // SEQ 专用模型：level 不入参（固定 order-2）；任何输入都可编码（模型对任意 nibble 流有效）。
+            Compressor::DnaCtx => Ok(crate::dnamodel::compress_dna(data)),
         }
     }
 
@@ -160,6 +169,8 @@ impl Compressor {
                 Ok(out)
             }
             Compressor::Bsc => crate::bsc::decompress(buf),
+            Compressor::DnaCtx => crate::dnamodel::decompress_dna(buf)
+                .ok_or_else(|| GzError::Codec("DNA 上下文模型解码失败".into())),
         }
     }
 }

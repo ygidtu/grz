@@ -484,7 +484,10 @@ pub(crate) fn encode_names_varwide(names: &[&[u8]]) -> Option<Vec<u8>> {
                 let text = std::str::from_utf8(s).ok()?;
                 vals.push(text.parse::<u64>().ok()?);
             }
-            // 差分 + 游程（同定宽）：连续相同差分合并为 (差分值, 重复次数)。
+            // 两种编码按 raw 长度取小（raw 与压缩后正相关）：
+            //   kind=2 差分+RLE+varint——结构列（小差分/游程）友好
+            //   kind=3 定宽 LE——高熵列（随机大数，差分无效、varint 偏松）；rep.bam 读名省 ~268K
+            let mut enc2 = Vec::new();
             let mut rle: Vec<(i64, u64)> = Vec::new();
             for i in 1..vals.len() {
                 let d = vals[i] as i64 - vals[i - 1] as i64;
@@ -493,12 +496,27 @@ pub(crate) fn encode_names_varwide(names: &[&[u8]]) -> Option<Vec<u8>> {
                     _ => rle.push((d, 1)),
                 }
             }
-            body.push(2u8); // kind=2：变宽差分数字列（无 width 字节）
-            crate::varint::write_varint(&mut body, vals[0]);
-            crate::varint::write_varint(&mut body, rle.len() as u64);
+            crate::varint::write_varint(&mut enc2, vals[0]);
+            crate::varint::write_varint(&mut enc2, rle.len() as u64);
             for (d, runs) in &rle {
-                crate::varint::write_varint(&mut body, zigzag(*d));
-                crate::varint::write_varint(&mut body, *runs);
+                crate::varint::write_varint(&mut enc2, zigzag(*d));
+                crate::varint::write_varint(&mut enc2, *runs);
+            }
+            let maxv = vals.iter().max().copied().unwrap_or(0);
+            let width = ((64 - maxv.leading_zeros() + 7) / 8).max(1) as usize;
+            let mut enc3 = Vec::with_capacity(1 + vals.len() * width);
+            enc3.push(width as u8);
+            for &v in &vals {
+                for i in 0..width {
+                    enc3.push((v >> (8 * i)) as u8);
+                }
+            }
+            if enc2.len() <= enc3.len() {
+                body.push(2u8);
+                body.extend_from_slice(&enc2);
+            } else {
+                body.push(3u8);
+                body.extend_from_slice(&enc3);
             }
         } else {
             // 字母列：要求全列相同（否则回退），常量存储。
@@ -566,6 +584,35 @@ pub(crate) fn decode_names_varwide(data: &[u8]) -> GzResult<Vec<Vec<u8>>> {
                     return Err(GzError::InvalidFile(format!(
                         "QNAME 变宽模板数字列数量不符: {produced} vs {n}"
                     )));
+                }
+                cols.push(col);
+            }
+            3 => {
+                // 定宽数字列：width 字节 + n × value(LE width 字节)；解码按值还原十进制串
+                let width = data
+                    .get(pos)
+                    .copied()
+                    .ok_or_else(|| GzError::InvalidFile("QNAME 变宽模板截断（定宽宽度）".into()))?
+                    as usize;
+                pos += 1;
+                if width == 0 || width > 8 {
+                    return Err(GzError::InvalidFile(format!(
+                        "QNAME 变宽模板定宽宽度非法 {width}"
+                    )));
+                }
+                let mut col = Vec::with_capacity(n);
+                for _ in 0..n {
+                    if pos + width > data.len() {
+                        return Err(GzError::InvalidFile(
+                            "QNAME 变宽模板越界（定宽数字列）".into(),
+                        ));
+                    }
+                    let mut v: u64 = 0;
+                    for i in 0..width {
+                        v |= (data[pos + i] as u64) << (8 * i);
+                    }
+                    pos += width;
+                    col.push(v.to_string().into_bytes());
                 }
                 cols.push(col);
             }
@@ -1289,6 +1336,34 @@ impl FormatCodec for FastqWithRef {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn names_varwide_roundtrip_fixedwidth_and_delta() {
+        // 高熵数字后缀（随机大数）→ 定宽列（kind=3）应被选中且 round-trip 无损
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        let mut hi: Vec<String> = Vec::new();
+        for _ in 0..5000 {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let suffix = (seed >> 33) % 1_000_000_000;
+            hi.push(format!("SRR30153377.{suffix}"));
+        }
+        let hi_refs: Vec<&[u8]> = hi.iter().map(|s| s.as_bytes()).collect();
+        let enc = encode_names_varwide(&hi_refs).expect("encode high-entropy");
+        let dec = decode_names_varwide(&enc).expect("decode high-entropy");
+        for (i, name) in hi.iter().enumerate() {
+            assert_eq!(dec[i], name.as_bytes(), "high-entropy rec {i}");
+        }
+        // 结构数字（连续）→ 差分列（kind=2）应被选中且 round-trip 无损
+        let seq: Vec<String> = (0..5000).map(|i| format!("read.{i}")).collect();
+        let seq_refs: Vec<&[u8]> = seq.iter().map(|s| s.as_bytes()).collect();
+        let enc2 = encode_names_varwide(&seq_refs).expect("encode sequential");
+        let dec2 = decode_names_varwide(&enc2).expect("decode sequential");
+        for (i, name) in seq.iter().enumerate() {
+            assert_eq!(dec2[i], name.as_bytes(), "sequential rec {i}");
+        }
+    }
 
     const SAMPLE: &[u8] = b"\
 @read1

@@ -46,6 +46,7 @@ fn probe_container_paired_roundtrip() {
         reference: None,
         embed_reference: false,
         fast: false,
+        max_ratio: false,
     };
     let mut buf = Vec::new();
     container::compress_paired(&r1, &r2, &mut buf, &Fastq, &opts, "a_1.fastq", "a_2.fastq").unwrap();

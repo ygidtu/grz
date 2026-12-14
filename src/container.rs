@@ -106,6 +106,12 @@ pub struct CompressOptions {
     /// `--fast`：选择器模式。首块探测各 section 的最优压缩器，后续块单路编码，
     /// 省去逐块 5 路试探；比率略升（约 +0.5–2%），压缩更快。默认关闭。
     pub fast: bool,
+    /// `--max-ratio`：把 LZMA 纳入默认候选集（最慢、最吃内存，但列式数据比率最优）。
+    /// **默认关闭**：仅用便宜编码器（Flate/Brotli/Lz4/Zstd/Bzip2 + QUAL/TAGS 的 bsc、SEQ 的 DnaCtx）。
+    /// 实测（2026-12-12，见 docs/GRZ_PROMPT.md）：默认去 LZMA 使 mouse 压缩 10.4→3.2s、
+    /// 内存 886→504MB；vcf/bam/orf 比率代价 ≤2.1%，速度/内存追平 genozip。
+    /// LZMA 的比率收益只集中在少数段（mouse SEQ、bam blob）——那些场景才需要显式开此档。
+    pub max_ratio: bool,
 }
 impl Default for CompressOptions {
     fn default() -> Self {
@@ -118,6 +124,7 @@ impl Default for CompressOptions {
             reference: None,
             embed_reference: false,
             fast: false,
+            max_ratio: false,
         }
     }
 }
@@ -201,6 +208,14 @@ fn bsc_eligible(kind: u8) -> bool {
         kind,
         bam_section::QUAL
             | bam_section::TAGS
+            | bam_section::READ_NAME_TMPL
+            | bam_section::SEQ_PACKED
+            | bam_section::SEQ_TMPL
+            | bam_section::CIGAR
+            | bam_section::TLEN
+            | bam_section::POS
+            | bam_section::NEXT_POS
+            | bam_section::NEXT_POS_MATE
             | fq_section::QUAL
             | sam_section::QUAL
             | sam_section::TAGS
@@ -217,6 +232,7 @@ fn compress_section_candidates(
     strategy: &Strategy,
     winners: Option<&HashMap<u8, (Codec, Compressor)>>,
     level: u32,
+    max_ratio: bool,
 ) -> GzResult<(Codec, Compressor, Vec<u8>)> {
     // --fast：探测记录的胜者组合，单路编码
     if let Some(&(codec, comp)) = winners.and_then(|m| m.get(&kind)) {
@@ -255,14 +271,32 @@ fn compress_section_candidates(
                 Compressor::Lzma,
                 Compressor::Bzip2,
             ] {
+                // 默认（未开 --max-ratio）跳过 LZMA：实测它是速度/内存主因，
+                // 而比率收益集中在少数段（mouse SEQ +15.9%、bam blob +12.8%），
+                // 其余段近乎白烧（vcf 全文件只值 2.9KB 却吃 1.9s+360MB）。
+                if !max_ratio && comp == Compressor::Lzma {
+                    continue;
+                }
                 consider(picked, comp)?;
             }
-            // (Raw, Lzma)：跳过 codec 变换，原始 section 字节直接进 LZMA
-            consider(Codec::Raw, Compressor::Lzma)?;
+            // (Raw, Lzma)：跳过 codec 变换，原始 section 字节直接进 LZMA。
+            // picked==Raw 时上面循环已试过同一输入——再跑一遍是字节级重复劳动
+            // （输出相同、择优用严格小于、永不替换），可证明纯浪费，跳过。
+            // 实测（插桩，rep.bam）：44.6% 的段 picked==Raw；LZMA 占压缩 CPU ~68%。
+            // 同样受 --max-ratio 门控（默认关）。
+            if picked != Codec::Raw && max_ratio {
+                consider(Codec::Raw, Compressor::Lzma)?;
+            }
             // libbsc（上下文混合）：仅 QUAL/TAGS 这类高熵列尝试（见 [`bsc_eligible`]）。
             // 喂原始 section 字节：libbsc 内部建模已涵盖差分变换，实测 raw ≥ delta。
             if bsc_eligible(kind) {
                 consider(Codec::Raw, Compressor::Bsc)?;
+            }
+            // SEQ 专用模型（T2.3）：仅 4-bit 打包 SEQ（SEQ_PACKED）——nibble 即碱基流，模型直接适用。
+            // 实测（rep.bam）：长程重复结构上局部上下文弱于 LZMA 匹配；作为候选参与择优，
+            // 管线逐文件裁决（严格小于比较：模型输则选择不变、输出不变）。
+            if kind == crate::parse::bam::bam_section::SEQ_PACKED {
+                consider(Codec::Raw, Compressor::DnaCtx)?;
             }
             Ok(best.expect("候选非空"))
         }
@@ -284,7 +318,7 @@ fn probe_selectors(
     let mut winners = HashMap::with_capacity(sections.len());
     for sec in &sections {
         let (codec, comp, _) =
-            compress_section_candidates(&sec.data, sec.kind, &opts.strategy, None, opts.level)?;
+            compress_section_candidates(&sec.data, sec.kind, &opts.strategy, None, opts.level, opts.max_ratio)?;
         winners.insert(sec.kind, (codec, comp));
     }
     Ok(winners)
@@ -303,7 +337,7 @@ fn encode_vblock(
     let mut digest_in = Vec::new();
     for sec in &sections {
         let (codec, comp, payload) =
-            compress_section_candidates(&sec.data, sec.kind, &opts.strategy, winners, opts.level)?;
+            compress_section_candidates(&sec.data, sec.kind, &opts.strategy, winners, opts.level, opts.max_ratio)?;
         digest_in.extend_from_slice(&sec.data);
         body.push(sec.kind);
         body.push(codec.id());
@@ -449,6 +483,8 @@ pub fn compress_stream<R: Read, W: Write>(
         }
     }
     if !batch.is_empty() {
+        // S1：收尾 flush 也纳入计时——此前漏计，块数<线程数时编码全落进 "other"、flush 恒 0。
+        let t_f = std::time::Instant::now();
         flush_batch(
             &mut writer,
             &mut batch,
@@ -459,6 +495,7 @@ pub fn compress_stream<R: Read, W: Write>(
             &mut out_pos,
             &mut stats,
         )?;
+        t_flush += t_f.elapsed();
     }
     if timing {
         let wall = t_start.elapsed();
@@ -933,23 +970,29 @@ pub struct FileMeta {
     pub ratio: f64,
     pub vblocks: usize,
     pub file_checksum: u64,
-    pub section_breakdown: Vec<(u8, &'static str, &'static str, u32, u32)>,
+    pub section_breakdown: Vec<(u8, &'static str, &'static str, u64, u64)>,
 }
 
 pub fn info(container: &[u8]) -> GzResult<FileMeta> {
     let parsed = parse_container(container)?;
-    let mut breakdown = Vec::new();
-    if let Some(vb) = parsed.vblocks.first() {
+    // 按 kind 聚合全部 VBlock 的段尺寸（recon/comp 求和，按 comp 降序）；
+    // codec/compressor 取首次出现者作代表（grz 逐 VBlock 选型，可能不同）。
+    use std::collections::BTreeMap;
+    let mut agg: BTreeMap<u8, (&'static str, &'static str, u64, u64)> = BTreeMap::new();
+    for vb in &parsed.vblocks {
         for s in &vb.sections {
-            breakdown.push((
-                s.meta.kind,
-                codec_name(s.meta.codec),
-                comp_name(s.meta.compressor),
-                s.meta.recon_len,
-                s.meta.comp_len,
-            ));
+            let e = agg
+                .entry(s.meta.kind)
+                .or_insert((codec_name(s.meta.codec), comp_name(s.meta.compressor), 0, 0));
+            e.2 += s.meta.recon_len as u64;
+            e.3 += s.meta.comp_len as u64;
         }
     }
+    let mut breakdown: Vec<(u8, &'static str, &'static str, u64, u64)> = agg
+        .into_iter()
+        .map(|(k, (co, cp, r, c))| (k, co, cp, r, c))
+        .collect();
+    breakdown.sort_by(|a, b| b.4.cmp(&a.4));
     let original_size = parsed.original_size;
     let compressed_size = container.len() as u64;
     Ok(FileMeta {
@@ -1412,7 +1455,7 @@ fn encode_vblock_paired(
     let mut body = Vec::new();
     for sec in &sections {
         let (codec, comp, payload) =
-            compress_section_candidates(&sec.data, sec.kind, &opts.strategy, winners, opts.level)?;
+            compress_section_candidates(&sec.data, sec.kind, &opts.strategy, winners, opts.level, opts.max_ratio)?;
         digest_in.extend_from_slice(&sec.data);
         body.push(sec.kind);
         body.push(codec.id());

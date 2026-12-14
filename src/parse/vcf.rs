@@ -226,6 +226,65 @@ pub mod vcf_section {
     pub const INFO: u8 = 18;
     pub const FORMAT: u8 = 19;
     pub const SAMPLES: u8 = 20;
+    /// POS 段（差值数值变体）：`varint(n) + zigzag(pos[0]) + zigzag(pos[i]−pos[i−1])×(n−1)`。
+    /// POS 是数值列，十进制文本直存（kind 12）对连续/平滑坐标序浪费大（bp_1m 实测
+    /// 文本+lzma 259K vs 差值编码 ~3K）。与 kind 12 互斥出现、按存在与否分派；
+    /// 老文件只有 kind 12，非数值 POS（畸形行）回退 kind 12。
+    pub const POS_DELTA: u8 = 21;
+}
+
+/// VCF POS 列差值数值编码（见 [`vcf_section::POS_DELTA`]）。
+/// 任一值非数值 / 超 i64 / 十进制 round-trip 不一致（前导零 "007" 等）→ None，调用方回退文本列。
+fn pack_pos_delta(cols: &[&[u8]]) -> Option<Vec<u8>> {
+    let n = cols.len();
+    if n == 0 {
+        return None;
+    }
+    let mut vals: Vec<u64> = Vec::with_capacity(n);
+    for c in cols {
+        let s = std::str::from_utf8(c).ok()?;
+        let v: u64 = s.parse().ok()?;
+        if v > i64::MAX as u64 {
+            return None;
+        }
+        // 十进制 round-trip 校验：编码后还原必须逐字节等于原文（防前导零等有损情形）
+        if v.to_string().as_bytes() != *c {
+            return None;
+        }
+        vals.push(v);
+    }
+    let mut out = Vec::with_capacity(n + 16);
+    crate::varint::write_varint(&mut out, n as u64);
+    crate::varint::write_zigzag(&mut out, vals[0] as i64);
+    for i in 1..n {
+        // 两值均 ∈ [0, i64::MAX]，差 ∈ [−i64::MAX, i64::MAX]，i64 不溢出
+        let d = vals[i] as i64 - vals[i - 1] as i64;
+        crate::varint::write_zigzag(&mut out, d);
+    }
+    Some(out)
+}
+
+/// [`pack_pos_delta`] 的逆：还原十进制文本列（与文本编码输出逐字节一致）。
+fn unpack_pos_delta(data: &[u8]) -> GzResult<Vec<Vec<u8>>> {
+    let mut p = 0usize;
+    let n = crate::varint::read_varint(data, &mut p)? as usize;
+    let mut out: Vec<Vec<u8>> = Vec::with_capacity(n.min(1 << 20));
+    let mut prev: i64 = 0;
+    for i in 0..n {
+        let d = crate::varint::read_zigzag(data, &mut p)?;
+        prev = if i == 0 {
+            d
+        } else {
+            prev
+                .checked_add(d)
+                .ok_or_else(|| GzError::InvalidFile("VCF POS 差值累加溢出".into()))?
+        };
+        if prev < 0 {
+            return Err(GzError::InvalidFile("VCF POS 还原出负值".into()));
+        }
+        out.push((prev as u64).to_string().into_bytes());
+    }
+    Ok(out)
 }
 
 pub struct Vcf;
@@ -273,6 +332,13 @@ impl FormatCodec for Vcf {
             samples_joined.push(joined);
         }
         for c in 0..9 {
+            if c == 1 {
+                // POS 列：差值数值编码优先（kind 21）；失败回退文本列（kind 12，旧布局）
+                if let Some(data) = pack_pos_delta(&cols[c]) {
+                    secs.push(SectionData { kind: vcf_section::POS_DELTA, data });
+                    continue;
+                }
+            }
             secs.push(SectionData { kind: kinds[c], data: pack_columns(&cols[c]) });
         }
         let refs: Vec<&[u8]> = samples_joined.iter().map(|s| s.as_slice()).collect();
@@ -290,8 +356,22 @@ impl FormatCodec for Vcf {
         }
         let chrom = unpack_columns(get(vcf_section::CHROM))?;
         let n = chrom.len();
+        // POS：差值数值段（kind 21）优先；老文件/非数值 POS 为文本列（kind 12）
+        let pos_cols: Vec<Vec<u8>> =
+            if let Some(p) = sections.iter().find(|s| s.kind == vcf_section::POS_DELTA) {
+                unpack_pos_delta(&p.data)?
+            } else {
+                unpack_columns(get(vcf_section::POS))?
+            };
+        if pos_cols.len() != n {
+            return Err(GzError::InvalidFile(format!(
+                "VCF POS 列计数 {} 与 CHROM {} 不一致",
+                pos_cols.len(),
+                n
+            )));
+        }
         let cols = [
-            unpack_columns(get(vcf_section::POS))?,
+            pos_cols,
             unpack_columns(get(vcf_section::ID))?,
             unpack_columns(get(vcf_section::REF))?,
             unpack_columns(get(vcf_section::ALT))?,
@@ -413,5 +493,33 @@ chr1	200	rs1	C	T,G	.	.	DP=5	GT:DP	./.	0/1:7
     fn roundtrip_bytes() {
         let v = parse_vcf(SAMPLE.as_bytes()).unwrap();
         assert_eq!(vcf_to_bytes(&v), SAMPLE.as_bytes());
+    }
+
+    #[test]
+    fn pos_delta_roundtrip_and_fallback() {
+        let vcf = Vcf;
+        let hdr = "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n";
+        // 连续 + 跳变 + 重复坐标 → 差值段（kind 21），round-trip 逐字节一致
+        let data = format!(
+            "{hdr}20\t1\t.\tN\t<NON_REF>\t.\t.\t.\n\
+             20\t2\t.\tN\t<NON_REF>\t.\t.\t.\n\
+             20\t5\t.\tA\tT\t.\t.\t.\n\
+             20\t5\t.\tC\tG\t.\t.\t.\n\
+             20\t999999\t.\tG\tA\t.\t.\t.\n"
+        );
+        let secs = vcf.to_sections(data.as_bytes()).unwrap();
+        assert!(secs.iter().any(|s| s.kind == vcf_section::POS_DELTA), "数值 POS 应走差值段");
+        assert!(!secs.iter().any(|s| s.kind == vcf_section::POS), "差值段与文本段互斥");
+        assert_eq!(vcf.from_sections(&secs).unwrap(), data.as_bytes(), "round-trip 逐字节");
+        // 非数值 POS → 回退文本列（kind 12），仍无损
+        let bad = format!("{hdr}20\tx1\t.\tN\t<NON_REF>\t.\t.\t.\n");
+        let secs2 = vcf.to_sections(bad.as_bytes()).unwrap();
+        assert!(secs2.iter().any(|s| s.kind == vcf_section::POS), "非数值 POS 回退文本列");
+        assert_eq!(vcf.from_sections(&secs2).unwrap(), bad.as_bytes());
+        // 前导零 → 回退文本（round-trip 校验拦截）
+        let lz = format!("{hdr}20\t007\t.\tN\t<NON_REF>\t.\t.\t.\n");
+        let secs3 = vcf.to_sections(lz.as_bytes()).unwrap();
+        assert!(secs3.iter().any(|s| s.kind == vcf_section::POS), "前导零应回退文本列");
+        assert_eq!(vcf.from_sections(&secs3).unwrap(), lz.as_bytes());
     }
 }
