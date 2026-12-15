@@ -12,8 +12,8 @@
 #   ./bench.sh --fair            正式公平对比（grz vs genozip，见下）
 #
 # --fair 方法论（与门禁模式的区别）:
-#   - 档位对齐：default↔default、fast↔grz --fast/genozip --fast、
-#     best↔grz --max-ratio/genozip --best（两工具都无数字档位，按语义配对）；
+#   - 档位对齐：default↔default、fast↔grz（无旗标，2026-12-15 撤 --fast）/genozip --fast、
+#     best↔grz --best/genozip --best（grz 参数 2026-12-15 前名 --max-ratio）；
 #   - 双向计时：压缩与解压都计时（/usr/bin/time -v → wall/user/sys/峰值RSS）；
 #   - warm-up 1 轮（round=0，不入统计）+ 计时轮（default 5 轮、fast/best 3 轮）；
 #   - 同一轮内两工具交替执行（奇数轮反序），抵消机器负载漂移；
@@ -283,7 +283,9 @@ PYEOF
 #   plain_bytes,comp_bytes,ratio,wall_s,user_s,sys_s,rss_mb,integrity,note
 FAIR_CSV_HEADER="tool,dataset,mode,direction,round,plain_bytes,comp_bytes,ratio,wall_s,user_s,sys_s,rss_mb,integrity,note"
 
-fair_flags_grz() { case "$1" in fast) echo "--fast" ;; best) echo "--max-ratio" ;; *) echo "" ;; esac; }
+# grz fast 模式：--fast 旗标 2026-12-15 撤销（非 BAM 默认即 probe-then-fix，有效面仅
+# BAM ≤1GiB 且 R2b 判边际）→ grz 不传旗标，配对语义 = "grz 默认 ↔ genozip --fast"
+fair_flags_grz() { case "$1" in fast) echo "" ;; best) echo "--best" ;; *) echo "" ;; esac; }
 fair_flags_gz()  { case "$1" in fast) echo "--fast" ;; best) echo "--best" ;; *) echo "" ;; esac; }
 fair_rounds_for() { case "$1" in default) echo "$FAIR_ROUNDS" ;; *) echo "$FAIR_ROUNDS_ALT" ;; esac; }
 

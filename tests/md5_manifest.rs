@@ -29,7 +29,7 @@ fn opts(vblock_bytes: usize) -> CompressOptions {
         reference: None,
         embed_reference: false,
         fast: false,
-        max_ratio: false,
+        best: false,
     }
 }
 
@@ -61,11 +61,11 @@ fn content_md5_matches_plaintext_multi_vblock_parallel() {
     let st = container::compress_stream(SAMPLE, &mut out, &Fastq, &opts(16), "x.fastq.gz").unwrap();
     assert_eq!(st.content_md5, expected_md5(SAMPLE));
 
-    for gzip in [false, true] {
+    for flavor in [container::OutFlavor::Plain, container::OutFlavor::GzipMember] {
         let mut back = Vec::new();
         let st2 =
-            container::decompress_parallel(&out[..], &mut back, None, 4, 6, gzip).unwrap();
-        assert_eq!(st2.content_md5, expected_md5(SAMPLE), "gzip={gzip}");
+            container::decompress_parallel(&out[..], &mut back, None, 4, 6, flavor).unwrap();
+        assert_eq!(st2.content_md5, expected_md5(SAMPLE), "flavor={flavor:?}");
     }
 }
 

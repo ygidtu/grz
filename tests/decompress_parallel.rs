@@ -17,13 +17,13 @@ fn opts(vb: usize) -> CompressOptions {
         reference: None,
         embed_reference: false,
         fast: false,
-        max_ratio: false,
+        best: false,
     }
 }
 
 fn parallel_plain(container: &[u8], threads: usize) -> Vec<u8> {
     let mut out = Vec::new();
-    container::decompress_parallel(container, &mut out, None, threads, 6, false).unwrap();
+    container::decompress_parallel(container, &mut out, None, threads, 6, container::OutFlavor::Plain).unwrap();
     out
 }
 
@@ -43,7 +43,7 @@ fn parallel_gzip_output_is_multimember_and_lossless() {
     let raw = synth::synth_fastq(5000, 80, 78);
     let c = container::compress(&raw, &Fastq, &opts(8192)).unwrap();
     let mut gz = Vec::new();
-    container::decompress_parallel(&c[..], &mut gz, None, 4, 6, true).unwrap();
+    container::decompress_parallel(&c[..], &mut gz, None, 4, 6, container::OutFlavor::GzipMember).unwrap();
     // 输出必须是合法（multi-member）gzip，解压回原始明文
     let mut back = Vec::new();
     MultiGzDecoder::new(&gz[..]).read_to_end(&mut back).unwrap();
@@ -57,7 +57,7 @@ fn parallel_gzip_handles_no_trailing_newline() {
     let raw = &full[..full.len() - 1]; // 去掉末尾 \n
     let c = container::compress(raw, &Fastq, &opts(4096)).unwrap();
     let mut gz = Vec::new();
-    container::decompress_parallel(&c[..], &mut gz, None, 4, 6, true).unwrap();
+    container::decompress_parallel(&c[..], &mut gz, None, 4, 6, container::OutFlavor::GzipMember).unwrap();
     let mut back = Vec::new();
     MultiGzDecoder::new(&gz[..]).read_to_end(&mut back).unwrap();
     assert_eq!(back, raw);
@@ -71,7 +71,7 @@ fn parallel_detects_corruption() {
     let mid = bad.len() / 2;
     bad[mid] ^= 0xFF;
     let mut out = Vec::new();
-    assert!(container::decompress_parallel(&bad[..], &mut out, None, 4, 6, true).is_err());
+    assert!(container::decompress_parallel(&bad[..], &mut out, None, 4, 6, container::OutFlavor::GzipMember).is_err());
 }
 
 #[test]
@@ -91,6 +91,6 @@ fn streaming_reader_decompress_matches() {
     let c = container::compress(&raw, &Fastq, &opts(4096)).unwrap();
     let mut out = Vec::new();
     let reader = std::io::BufReader::new(std::io::Cursor::new(&c[..]));
-    container::decompress_parallel(reader, &mut out, None, 4, 6, false).unwrap();
+    container::decompress_parallel(reader, &mut out, None, 4, 6, container::OutFlavor::Plain).unwrap();
     assert_eq!(out, raw);
 }

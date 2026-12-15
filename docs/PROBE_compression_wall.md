@@ -168,3 +168,26 @@ GRZ_TIMING 内部分解裁决。**含义**：CPU 数字对低块数数据集（b
 
 数据口径：全部沿用 fair run 数据集（md5 见 `results/runs/20261214_094756/manifest.txt`）；
 BAM 比率分母 = BGZF 文件字节（沿用 bench 约定）；机器负载随 manifest 记录。
+
+---
+
+## 执行记录（2026-12-14，冻结后追加——原文不改）
+
+- **P1 已实际执行**（借"代码块级对比分析"之测量，GRZ_TIMING × 6 数据集）：
+  scan+other 占 wall = atac 51% / mouse 45% / wgs 53% / vcf 40% / **orf 73%** / bam 21%
+  → **K1 对 FASTQ/VCF 触发**（串行路径主导），主杠杆 = R1（二次方重扫修复）；
+  BAM 为 flush 主导（79%），归 R3/R2b 管。
+- **P2 缩放定律顺带验证**：scan ∝ vblock（0.98/3.57/13.85s @ 1/4/16MB，预测误差 <8%），
+  证实冗余因子 = vblock/64KB；`--vblock-mb 16` 附带产出比率杠杆数据（orf −4.0%）。
+- **P3 定点实验已做**（`--compressor` 定点 × orf/vcf/bam）：bzip2 为 VCF flush 主成本
+  （auto 3.28 ≈ bzip2 定点 3.25）；压缩器边际成本阶梯 bzip2≳brotli > zstd > flate≈lz4。
+- **R1 落地**：填-扫分离（含巨记录保进步路径），6 数据集 .grz md5 逐字节不变，
+  wall −48~−57%（自比；run `20261214_141855`）。
+- **§5 矩阵走位**：K1 触发 → "转串行路径优化"兑现（R1）；R1 之后 flush 重新成为
+  wall 主导成分，§5 的"flush 主导 → 建 ①'"分支以 R2a 形式复活（probe-then-fix 降默认、
+  BAM 排除），另加 R3（BAM 解压）与 R9（bsc 参数）。
+- **§6 预期勘误**："wall −30~50%"为当时未实测预期；P0 实测 ① 单独上限 = wall 0~17.6%。
+  实际落地为 R1+R2a 组合：大 FASTQ 自比 −54~−70%（超原预期，但归因非 ① 单独）。
+- **P4 未执行**：R2a 直接以 fast 档实测体积代价（≤0.016%）+ bench 体积门禁覆盖漂移风险；
+  胜者漂移仪表留作 R2b（BAM 继承机制）前置。
+- 详见 `docs/GRZ_TASK_PLAN.md` "四步改进执行"块。

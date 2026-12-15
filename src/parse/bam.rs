@@ -10,13 +10,12 @@ use crate::error::{GzError, GzResult};
 use crate::reference::Reference;
 use crate::varint::{pack_delta_i32, unpack_delta_i32};
 use flate2::read::DeflateDecoder;
-use flate2::write::DeflateEncoder;
-use flate2::Compression;
+use libdeflater::CompressionLvl;
 use std::io::{Read, Write};
 
 const SEQ_TABLE: &[u8; 16] = b"=ACMGRSVTWYHKDBN";
 const CIGAR_OPS: &[u8] = b"MIDNSHP=X";
-const BGZF_EOF: &[u8] = &[
+pub const BGZF_EOF: &[u8] = &[
     0x1f, 0x8b, 0x08, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0x06, 0x00, b'B', b'C', 0x02, 0x00,
     0x1b, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 ];
@@ -210,8 +209,14 @@ fn try_block(win: &[u8]) -> GzResult<Option<(Vec<u8>, usize)>> {
     Ok(Some((block, member_end)))
 }
 
-/// 把原始字节压缩为 BGZF（按 64 KiB 分块 + EOF）。
-pub fn bgzf_compress(raw: &[u8]) -> GzResult<Vec<u8>> {
+/// BGZF 重压缩级别（libdeflate 1–12）。6 = 与旧 flate2-6 同量级（实测还原体积 +1.7%
+/// vs 原文件，优于 genozip 默认 igzip-2 的 +3.5%）；成员已并行压缩（见 decompress_parallel
+/// 的 BgzfMember 模式），级别只影响单成员成本，不再串行卡墙钟。
+const BGZF_DEFLATE_LEVEL: i32 = 6;
+
+/// BGZF 成员流：按 64 KiB 分块压缩，**不含 EOF**——可按 VBlock 逐块并行生成、
+/// 顺序拼接，流尾统一追加一个 [`BGZF_EOF`]（成员相互独立，BGZF 读取器按序消费）。
+pub fn bgzf_members(raw: &[u8]) -> GzResult<Vec<u8>> {
     const MAX_UNC: usize = 0x1_0000;
     let mut out = Vec::new();
     if raw.is_empty() {
@@ -223,14 +228,29 @@ pub fn bgzf_compress(raw: &[u8]) -> GzResult<Vec<u8>> {
         out.extend_from_slice(&deflate_block(&raw[i..end])?);
         i = end;
     }
+    Ok(out)
+}
+
+/// 把原始字节压缩为完整 BGZF（成员流 + EOF）。
+pub fn bgzf_compress(raw: &[u8]) -> GzResult<Vec<u8>> {
+    let mut out = bgzf_members(raw)?;
     out.extend_from_slice(BGZF_EOF);
     Ok(out)
 }
 
 fn deflate_block(uncomp: &[u8]) -> GzResult<Vec<u8>> {
-    let mut enc = DeflateEncoder::new(Vec::new(), Compression::new(6));
-    enc.write_all(uncomp)?;
-    let deflated = enc.finish()?;
+    // R3：libdeflate raw deflate（RFC1951）替代 flate2(miniz_oxide)。BGZF 重建在解压
+    // 关键路径上串行：实测 flate2-6 ≈ 25MB/s（rep.bam 解压 wall 的 ~96%），libdeflate
+    // 同级快 ~6-12×、比率同量级（genozip 默认档 likewise 取速度优先的 igzip level-2）。
+    // 输出形状不变：raw deflate 流 + BGZF 成员壳（头/BC/CRC32/ISIZE 手工拼装照旧）。
+    let lvl = CompressionLvl::new(BGZF_DEFLATE_LEVEL)
+        .unwrap_or_else(|_| CompressionLvl::fastest());
+    let mut c = libdeflater::Compressor::new(lvl);
+    let mut deflated = vec![0u8; c.deflate_compress_bound(uncomp.len())];
+    let n = c
+        .deflate_compress(uncomp, &mut deflated)
+        .map_err(|e| GzError::Codec(format!("libdeflate deflate 失败: {e:?}")))?;
+    deflated.truncate(n);
     let bsize = 10 + 2 + 6 + deflated.len() + 8;
     let mut m = Vec::with_capacity(bsize);
     m.extend_from_slice(&[0x1f, 0x8b, 0x08, 0x04, 0, 0, 0, 0, 0, 0xff]);

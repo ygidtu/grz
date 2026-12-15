@@ -587,7 +587,7 @@ mod tests {
             reference: None,
             embed_reference: false,
             fast: false,
-            max_ratio: false,
+            best: false,
         };
         let c = container::compress(&raw, &Fastq, &opts).unwrap();
         assert_eq!(container::decompress(&c).unwrap(), raw);

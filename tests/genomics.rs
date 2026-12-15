@@ -18,7 +18,7 @@ fn opts(vblock: usize) -> CompressOptions {
         reference: None,
         embed_reference: false,
         fast: false,
-        max_ratio: false,
+        best: false,
     }
 }
 
@@ -139,6 +139,21 @@ fn bam_container_roundtrip_raw_bytes() {
 }
 
 #[test]
+fn bam_parallel_bgzf_members_are_valid_bgzf() {
+    // R3：BgzfMember 模式（解压关键路径）——输出 = 各 VBlock 成员流拼接 + 流尾单 EOF；
+    // 须为合法 BGZF（bgzf_decompress 全量可读），且还原后与原 BAM 字节逐字节一致。
+    // 小 vblock → 多块，验证跨块成员拼接。
+    let bgzf = synth::synth_bam(3_000, 80, 34);
+    let raw = bam::bgzf_decompress(&bgzf).unwrap();
+    let c = container::compress(&raw, &Bam, &opts(4096)).unwrap();
+    let mut out = Vec::new();
+    container::decompress_parallel(&c[..], &mut out, None, 4, 6, container::OutFlavor::BgzfMember)
+        .unwrap();
+    assert!(out.ends_with(bam::BGZF_EOF), "尾部须为 BGZF EOF 成员");
+    assert_eq!(bam::bgzf_decompress(&out).unwrap(), raw);
+}
+
+#[test]
 fn multi_vblock_roundtrip_all_formats() {
     for (fmt, raw) in [
         (&Vcf as &dyn FormatCodec, synth::synth_vcf(2_000, 10, 41)),
@@ -167,7 +182,7 @@ fn corrupt_container_detected() {
             reference: None,
             embed_reference: false,
             fast: false,
-            max_ratio: false,
+            best: false,
         },
     )
     .unwrap();
@@ -264,7 +279,7 @@ fn art_roundtrip_is_byte_exact_and_shrinks_seq() {
         reference: Some(reference.clone()),
         embed_reference: false,
         fast: false,
-        max_ratio: false,
+        best: false,
     };
     let c_art = container::compress(&raw, &BamWithRef::new(reference.clone()), &opts_ref).unwrap();
     assert!(
@@ -294,7 +309,7 @@ fn art_decompress_requires_reference() {
         reference: Some(reference.clone()),
         embed_reference: false,
         fast: false,
-        max_ratio: false,
+        best: false,
     };
     let c = container::compress(&raw, &BamWithRef::new(reference), &opts_ref).unwrap();
     // 不提供参考应报错
@@ -315,7 +330,7 @@ fn art_wrong_reference_detected() {
         reference: Some(reference.clone()),
         embed_reference: false,
         fast: false,
-        max_ratio: false,
+        best: false,
     };
     let c = container::compress(&raw, &BamWithRef::new(reference), &opts_ref).unwrap();
     // 用不同参考解压 → 摘要不符
@@ -390,7 +405,7 @@ fn sam_art_roundtrip_byte_exact_and_shrinks_seq() {
         reference: Some(reference.clone()),
         embed_reference: false,
         fast: false,
-        max_ratio: false,
+        best: false,
     };
     let c_art = container::compress(&sam, &SamWithRef::new(reference.clone()), &opts_ref).unwrap();
     assert!(
@@ -418,7 +433,7 @@ fn sam_art_decompress_requires_reference() {
         reference: Some(reference.clone()),
         embed_reference: false,
         fast: false,
-        max_ratio: false,
+        best: false,
     };
     let c = container::compress(&sam, &SamWithRef::new(reference), &opts_ref).unwrap();
     assert!(container::decompress(&c).is_err()); // 无参考应报错
@@ -439,7 +454,7 @@ fn art_embed_reference_roundtrip_without_external() {
         reference: Some(reference.clone()),
         embed_reference: true,
         fast: false,
-        max_ratio: false,
+        best: false,
     };
     let c = container::compress(&raw, &BamWithRef::new(reference), &opts_embed).unwrap();
     // decompress 传 None（无外部参考）应从内嵌 blob 自动构造并字节级还原

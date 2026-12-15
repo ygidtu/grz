@@ -4,7 +4,7 @@ use flate2::read::MultiGzDecoder;
 use genozip_rs::compress::Strategy;
 use genozip_rs::container::{self, CompressOptions, Stats};
 use genozip_rs::error::{exit, GzError, GzResult};
-use genozip_rs::parse::bam::{self, BgzfReader, BgzfWriter};
+use genozip_rs::parse::bam::{self, BgzfReader};
 use genozip_rs::parse::FormatCodec;
 use genozip_rs::progress::{self, IoProgress};
 use genozip_rs::reference::Reference;
@@ -54,9 +54,8 @@ struct CompressArgs {
     /// 覆盖格式检测：fastq | sam | bam | vcf
     #[arg(long)]
     format: Option<String>,
-    /// VBlock 大小（MB）。0（默认）= 自适应：输入磁盘大小/128，钳制 [4, 16]MB——
-    /// 大 VBlock 给 LZMA/bzip2 更多上下文（比率更好），但内存随并行任务数线性涨；
-    /// /128 保证并行度。极限比率+内存充裕可显式 --vblock-mb 64。
+    /// VBlock 大小（MB）。0（默认）= 16MB（R6 策略：体积随块长单调改善、wall/RSS
+    /// 仍在 genozip 带内，依据见 resolve_vblock_bytes）。极限比率+内存充裕可显式 --vblock-mb 32/64。
     #[arg(long, default_value_t = 0.0)]
     vblock_mb: f64,
     #[arg(long, default_value = "auto")]
@@ -80,16 +79,13 @@ struct CompressArgs {
     /// 便于分发；容器增大约参考的 zstd 体积）。等价 genozip 的 -E。
     #[arg(short = 'R', long = "embed-ref", conflicts_with = "reference")]
     embed_ref: Option<PathBuf>,
-    /// 快速压缩：首块探测各字段最优压缩器、后续块单路编码（省 5 路试探）。
-    /// 比率约 +0.5–2%，压缩更快；适合吞吐优先、可接受轻微体积损失的场景。
+    /// 极限比率档（--best）：把 LZMA 等昂贵编码器纳入候选集（最慢、最吃内存，
+    /// 列式数据比率最优；2026-12-15 前名 --max-ratio）。
+    /// 默认关闭——仅用便宜编码器，速度/内存友好。实测对默认档增益：wgs −25.8% /
+    /// orf −5.3% / mouse −3.0% / atac −2.7% / bam −2.5% / vcf −0.01%（压缩慢
+    /// 2.3–3×、RSS +27~49%；见 docs/GRZ_TASK_PLAN.md best 档判定与 GRZ_PROMPT.md S2）。
     #[arg(long)]
-    fast: bool,
-    /// 极限比率：把 LZMA 纳入默认候选集（最慢、最吃内存，列式数据比率最优）。
-    /// 默认关闭——仅用便宜编码器，速度/内存友好。实测去 LZMA：mouse 10.4→3.2s、
-    /// 内存 886→504MB，vcf/bam/orf 比率代价 ≤2.1%（见 docs/GRZ_PROMPT.md）。
-    /// 仅当需要 LZMA 才能拿到的比率（如 mouse SEQ）时才开此档。
-    #[arg(long)]
-    max_ratio: bool,
+    best: bool,
     /// 保留原 .gz 文件字节（仅 .gz 输入）：整个原始文件直接入容器，解压还原为
     /// **原文件本身（逐字节一致，文件 md5 不变）**。代价：比率明显下降
     /// （gz 字节流对通用压缩器近不可压，实测约 +131%）——默认列式路径比率更好，
@@ -481,23 +477,21 @@ fn check_paired_md5(
 /// 探测成本被摊薄，净收益显著（BAM 实测 flush 时间 −70%、尺寸 +0.04%）。
 const LARGE_INPUT_BYTES: u64 = 1 << 30; // 1 GiB
 
-/// 解析 VBlock 字节数：`explicit_mb > 0` 时直接用；否则自适应——
-/// 输入磁盘大小 / 128，钳制 [4MB, 16MB]。
-/// 依据：大 VBlock 给 LZMA/bzip2 更长上下文（BAM 实测 4→16MB 比率 −3.7%），
-/// 但每任务流水线内存随 VBlock 线性涨（BAM 全文件实测 64MB 上限时峰值 30GB
-/// ——16MB 上限约省 3/4，比率只让 ~1.5%）；/128 保证 ≥128 个 VBlock 供多线程；
-/// 4MB 下限保持小文件的并行度与低内存（与旧默认一致）。stdin（大小未知）回退 4MB。
-/// 追求极限比率且内存充裕：显式 `--vblock-mb 64`。
-fn resolve_vblock_bytes(explicit_mb: f64, input_bytes: u64) -> usize {
-    const MIN: usize = 4 * 1024 * 1024;
-    const MAX: usize = 16 * 1024 * 1024;
+/// 解析 VBlock 字节数：`explicit_mb > 0` 时直接用；否则恒 16MB（R6 策略，2026-12-14）。
+/// 依据（终态矩阵：6 数据集 × {4,8,16,32}MB，配合探测子段采样）：
+/// - 体积随块长单调改善：vb16 = atac −17.6% / orf −3.9% / mouse −3.9% / wgs −4.2% /
+///   vcf −4.4% / bam −2.8%；vb32 时 grz 5/6 数据集体积反超 genozip（唯 bam +9.3%）；
+/// - wall/RSS：vb16 全数据集在 genozip ±15% 带内且 RSS 全低于 genozip；vb32 在
+///   mouse 超带（flush 2.85s，块数 3 并行度坍塌）；
+/// - 旧策略 disk/128 ∈ [4,16]MB 对基准规模文件全落 4MB 下限，上下文短于
+///   genozip（vb≥16MB，32t ×1.5）4–6 倍——FASTQ/VCF 比率差的主因。
+/// stdin（大小未知）同用 16MB。
+fn resolve_vblock_bytes(explicit_mb: f64, _input_bytes: u64) -> usize {
+    const DEFAULT: usize = 16 * 1024 * 1024;
     if explicit_mb > 0.0 {
         return (explicit_mb.max(0.001) * 1024.0 * 1024.0) as usize;
     }
-    if input_bytes == 0 {
-        return MIN;
-    }
-    ((input_bytes / 128) as usize).clamp(MIN, MAX)
+    DEFAULT
 }
 
 fn file_size_or_zero(p: &std::path::Path) -> u64 {
@@ -531,15 +525,19 @@ fn cmd_compress(a: &CompressArgs, quiet: bool, show_progress: bool) -> anyhow::R
     } else {
         file_size_or_zero(&a.input)
     };
-    // 大输入自动 probe-then-fix（--fast 语义）：全候选评估是压缩耗时大头
-    // （perf：LZMA 候选 ~73%），大文件下首块串行探测成本被 N 个 VBlock
-    // 摊薄（BAM 样本实测 flush 7s→2s、尺寸 +0.04%）；小文件保持逐块选优
-    // （串行探测反而吃掉收益）。
-    let fast = a.fast || input_bytes > LARGE_INPUT_BYTES;
-    if fast && !a.fast {
+    // probe-then-fix（内部选择器模式；2026-12-15 撤销独立 --fast 用户旗标，判定见
+    // docs/GRZ_TASK_PLAN.md）：首块探测 kind→胜者，后续块单路编码。
+    // R2a：除 BAM 外全格式默认启用——fair 实测 FASTQ/VCF 首块胜者锁定的体积代价
+    // +6B~+1,023B（≤0.016%），flush −50%、CPU −40~60%；BAM 有 +5.54% 体积代价
+    // （首块胜者对异构块不泛化）且其 scan 仅占 wall ~5%，保持逐块全评估。
+    // 大输入（>1 GiB）阈值保留：对 BAM 仍按规模强制启用（历史实测 flush 7s→2s）。
+    // 用户面（2026-12-15 起）：非 BAM 与 >1GiB = probe 锁定（默认行为）；BAM ≤1GiB =
+    // 逐块全评估。原 --fast 的有效面仅 BAM ≤1GiB（rep.bam 实测 CPU −45% / 体积
+    // +6.2%，R2b P-gate 判边际不值），故撤旗标、机制保留。
+    let fast = input_bytes > LARGE_INPUT_BYTES || kind != InputKind::Bam;
+    if fast {
         eprintln!(
-            "grz: 大输入（>{} GiB），自动启用 probe-then-fix（--fast 语义）：速度 ~2-3×、尺寸约 +0.04%",
-            LARGE_INPUT_BYTES >> 30
+            "grz: 自动启用 probe-then-fix：速度 ~2-3×、尺寸近乎不变（BAM 保持逐块择优，除非大输入）"
         );
     }
     let opts = CompressOptions {
@@ -551,7 +549,7 @@ fn cmd_compress(a: &CompressArgs, quiet: bool, show_progress: bool) -> anyhow::R
         reference: reference.clone(),
         embed_reference: embed,
         fast,
-        max_ratio: a.max_ratio,
+        best: a.best,
     };
 
     let out_path = match &a.output {
@@ -716,26 +714,38 @@ fn cmd_decompress(a: &DecompressArgs, show_progress: bool) -> anyhow::Result<()>
         .transpose()
         .map_err(anyhow::Error::from)?;
 
-    let file_writer = open_write(&out_path, a.force).map_err(anyhow::Error::from)?;
+    let mut file_writer = open_write(&out_path, a.force).map_err(anyhow::Error::from)?;
     let mut br = BufReader::with_capacity(1 << 20, prog.wrap(&mut f));
     let res = match mode {
         OutMode::Bgzf => {
-            let mut bw = BgzfWriter::new(file_writer);
-            container::decompress_parallel(&mut br, &mut bw, reference, a.threads, a.level, false)
-                .and_then(|st| bw.finish().map_err(GzError::Io).map(|()| st))
+            // R3b：BGZF 成员由各解码 worker 独立压缩（bgzf_members），主循环顺序
+            // 拼接 + 流尾单 EOF——旧 BgzfWriter 串行 deflate 曾占 BAM 解压墙钟 ~90%。
+            container::decompress_parallel(
+                &mut br, &mut file_writer, reference, a.threads, a.level,
+                container::OutFlavor::BgzfMember,
+            )
         }
         OutMode::Gzip => {
             let mut w = file_writer;
-            container::decompress_parallel(&mut br, &mut w, reference, a.threads, a.level, true)
+            container::decompress_parallel(
+                &mut br, &mut w, reference, a.threads, a.level,
+                container::OutFlavor::GzipMember,
+            )
         }
         OutMode::Plain => {
             let mut w = file_writer;
-            container::decompress_parallel(&mut br, &mut w, reference, a.threads, a.level, false)
+            container::decompress_parallel(
+                &mut br, &mut w, reference, a.threads, a.level,
+                container::OutFlavor::Plain,
+            )
         }
         OutMode::Raw => {
             // 直通：解码字节即原文件字节，直写（不包 gzip）
             let mut w = file_writer;
-            container::decompress_parallel(&mut br, &mut w, reference, a.threads, a.level, false)
+            container::decompress_parallel(
+                &mut br, &mut w, reference, a.threads, a.level,
+                container::OutFlavor::Plain,
+            )
         }
     };
     prog.finish();
@@ -789,32 +799,36 @@ fn cmd_decompress_buffered(a: &DecompressArgs, show_progress: bool) -> anyhow::R
         .map(|p| load_reference(p).map(Arc::new))
         .transpose()
         .map_err(anyhow::Error::from)?;
-    let file_writer = open_write(&out_path, a.force).map_err(anyhow::Error::from)?;
+    let mut file_writer = open_write(&out_path, a.force).map_err(anyhow::Error::from)?;
     let res = match mode {
         OutMode::Bgzf => {
-            let mut bw = BgzfWriter::new(file_writer);
+            // R3b：同流式路径——BGZF 成员并行压缩，writer 直写拼接。
             container::decompress_parallel(
-                &container[..],
-                &mut bw,
-                reference,
-                a.threads,
-                a.level,
-                false,
+                &container[..], &mut file_writer, reference, a.threads, a.level,
+                container::OutFlavor::BgzfMember,
             )
-            .and_then(|st| bw.finish().map_err(GzError::Io).map(|()| st))
         }
         OutMode::Gzip => {
             let mut w = file_writer;
-            container::decompress_parallel(&container[..], &mut w, reference, a.threads, a.level, true)
+            container::decompress_parallel(
+                &container[..], &mut w, reference, a.threads, a.level,
+                container::OutFlavor::GzipMember,
+            )
         }
         OutMode::Plain => {
             let mut w = file_writer;
-            container::decompress_parallel(&container[..], &mut w, reference, a.threads, a.level, false)
+            container::decompress_parallel(
+                &container[..], &mut w, reference, a.threads, a.level,
+                container::OutFlavor::Plain,
+            )
         }
         OutMode::Raw => {
             // 直通：解码字节即原文件字节，直写（不包 gzip）
             let mut w = file_writer;
-            container::decompress_parallel(&container[..], &mut w, reference, a.threads, a.level, false)
+            container::decompress_parallel(
+                &container[..], &mut w, reference, a.threads, a.level,
+                container::OutFlavor::Plain,
+            )
         }
     };
     prog.finish();
@@ -1014,14 +1028,11 @@ fn cmd_compress_paired(a: &CompressArgs, quiet: bool, show_progress: bool) -> Re
 
     let strategy = Strategy::parse(&a.compressor)?;
     let input_bytes = file_size_or_zero(&a.input) + file_size_or_zero(r2);
-    // 大输入自动 probe-then-fix（同单文件路径）
-    let fast = a.fast || input_bytes > LARGE_INPUT_BYTES;
-    if fast && !a.fast {
-        eprintln!(
-            "grz: 大输入（>{} GiB），自动启用 probe-then-fix（--fast 语义）：速度 ~2-3×、尺寸约 +0.04%",
-            LARGE_INPUT_BYTES >> 30
-        );
-    }
+    // R2a：paired 仅支持 FASTQ → probe-then-fix 默认启用（同单文件路径"非 BAM"规则）。
+    let fast = true;
+    eprintln!(
+        "grz: 自动启用 probe-then-fix：速度 ~2-3×、尺寸近乎不变"
+    );
     let opts = CompressOptions {
         vblock_bytes: resolve_vblock_bytes(a.vblock_mb, input_bytes),
         strategy,
@@ -1031,7 +1042,7 @@ fn cmd_compress_paired(a: &CompressArgs, quiet: bool, show_progress: bool) -> Re
         reference: None,
         embed_reference: false,
         fast,
-        max_ratio: a.max_ratio,
+        best: a.best,
     };
     let out_path = match &a.output {
         Some(p) => p.clone(),

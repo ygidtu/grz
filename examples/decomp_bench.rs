@@ -27,7 +27,7 @@ fn main() {
     // 2) 并行解码 → 丢弃
     let t = Instant::now();
     let mut s = sink();
-    let st = container::decompress_parallel(&c[..], &mut s, None, threads, 6, false).unwrap();
+    let st = container::decompress_parallel(&c[..], &mut s, None, threads, 6, container::OutFlavor::Plain).unwrap();
     let e = t.elapsed();
     eprintln!(
         "par{}   plain : {:6.2} s  {:6.1} MiB/s",
@@ -39,7 +39,7 @@ fn main() {
     // 3) 并行解码 + 并行 gzip（libdeflate）→ 文件（真实 I/O）
     let t = Instant::now();
     let mut f = File::create("/tmp/opencode/bench_par.gz").unwrap();
-    let _ = container::decompress_parallel(&c[..], &mut f, None, threads, level, true).unwrap();
+    let _ = container::decompress_parallel(&c[..], &mut f, None, threads, level, container::OutFlavor::GzipMember).unwrap();
     f.flush().unwrap();
     let e = t.elapsed();
     eprintln!("par{}   gzip->file : {:6.2} s", threads, e.as_secs_f64());

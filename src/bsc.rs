@@ -54,9 +54,10 @@ mod sys {
 }
 
 /// 压缩参数（固定；在真实 QUAL/TAGS 段数据上验证，见 `docs/EVALUATION.md`）。
-/// LZP 预处理：哈希表 log2 规模 / 最小匹配长度（libbsc 默认 15/72）。
-const LZP_HASH: i32 = 15;
-const LZP_MIN: i32 = 72;
+/// LZP 预处理：哈希表 log2 规模 / 最小匹配长度。R9：对齐 genozip 调用参数
+/// （codec_bsc.c：hash 16 / min 128；grz 旧值 15/72 为 libbsc 缺省附近自定）。
+const LZP_HASH: i32 = 16;
+const LZP_MIN: i32 = 128;
 /// 运行特性：仅 FASTMODE。未启用 OpenMP → 单线程；并行交给 grz rayon 跨 VBlock。
 const FEATURES: i32 = sys::FEATURE_FASTMODE;
 

@@ -207,6 +207,49 @@ impl Fastq {
         Ok(records)
     }
 
+    /// [`records_from`] + [`serialize`] 的扁平化等价物：section → 规范 FASTQ 字节，
+    /// **零逐记录分配**（seq/qual 直接切片写入、names 只物化一次、out 一次定容）。
+    /// 动机：vblock 恒 16MB 后每块串行段解压墙钟占比升高（GRZ_TIMING 实测
+    /// fmt_cpu ~0.06–0.27s/块，其中逐记录 3 次小分配 + serialize 二次拷贝为大头）。
+    /// 校验语义与旧路径一致（逐记录越界检查；QNAME 拼接长度校验在 decode_qname_section）。
+    pub fn serialize_sections(sections: &[SectionData]) -> GzResult<Vec<u8>> {
+        let get = |kind: u8| -> GzResult<&[u8]> {
+            sections
+                .iter()
+                .find(|s| s.kind == kind)
+                .map(|s| s.data.as_slice())
+                .ok_or_else(|| GzError::InvalidFile(format!("缺少 FASTQ section kind={kind}")))
+        };
+        let qname_lens = varint::unpack_lengths(get(fq_section::QNAME_LEN)?)?;
+        let seq_lens = varint::unpack_lengths(get(fq_section::SEQ_LEN)?)?;
+        if qname_lens.len() != seq_lens.len() {
+            return Err(GzError::InvalidFile("QNAME/SEQ 记录数不一致".into()));
+        }
+        let names = Self::decode_qname_section(get(fq_section::QNAME)?, &qname_lens)?;
+        let seq_buf = get(fq_section::SEQ)?;
+        let qual_buf = get(fq_section::QUAL)?;
+        let names_bytes: usize = names.iter().map(|n| n.len()).sum();
+        // @name\n seq\n +\n qual\n = name + 2×seq + 6 字节/记录（qual 与 seq 等长）
+        let mut out = Vec::with_capacity(names_bytes + 2 * seq_buf.len() + 6 * qname_lens.len());
+        let (mut sp, mut qlp) = (0usize, 0usize);
+        for (i, &sl) in seq_lens.iter().enumerate() {
+            if sp + sl > seq_buf.len() || qlp + sl > qual_buf.len() {
+                return Err(GzError::InvalidFile("section 数据越界（疑似损坏）".into()));
+            }
+            out.push(b'@');
+            out.extend_from_slice(&names[i]);
+            out.push(b'\n');
+            out.extend_from_slice(&seq_buf[sp..sp + sl]);
+            out.push(b'\n');
+            out.extend_from_slice(b"+\n");
+            out.extend_from_slice(&qual_buf[qlp..qlp + sl]);
+            out.push(b'\n');
+            sp += sl;
+            qlp += sl;
+        }
+        Ok(out)
+    }
+
     /// 序列化为规范 FASTQ 字节。
     pub fn serialize(records: &[FastqRecord]) -> Vec<u8> {
         let mut out = Vec::new();
@@ -1014,7 +1057,7 @@ impl FormatCodec for Fastq {
         Ok(Fastq::sections_from(&Fastq::parse_records(raw)?))
     }
     fn from_sections(&self, sections: &[SectionData]) -> GzResult<Vec<u8>> {
-        Ok(Fastq::serialize(&Fastq::records_from(sections)?))
+        Ok(Fastq::serialize_sections(sections)?)
     }
 
     fn to_sections_paired(&self, raw: &[u8], mate_raw: &[u8]) -> GzResult<Vec<SectionData>> {

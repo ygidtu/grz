@@ -2,7 +2,7 @@
 //!
 //! 设计：字段以**原始字符串**保存，保证容器往返字节级一致；genotype 另提供结构化视图供 PBWT 使用。
 use super::{
-    pack_columns, split_header_prefix, split_lines, unpack_columns, FormatCodec, SectionData,
+    pack_columns, split_header_prefix, split_lines, unpack_columns_flat, FormatCodec, SectionData,
     VblockSpan,
 };
 use crate::container::FORMAT_VCF;
@@ -265,10 +265,12 @@ fn pack_pos_delta(cols: &[&[u8]]) -> Option<Vec<u8>> {
 }
 
 /// [`pack_pos_delta`] 的逆：还原十进制文本列（与文本编码输出逐字节一致）。
-fn unpack_pos_delta(data: &[u8]) -> GzResult<Vec<Vec<u8>>> {
+/// POS 差值段还原为 u64 序列（溢出/负值校验同旧版；十进制文本在行拼装时
+/// 即时写出，不再逐行物化 String/Vec——R4 分配风暴治理的一部分）。
+fn unpack_pos_values(data: &[u8]) -> GzResult<Vec<u64>> {
     let mut p = 0usize;
     let n = crate::varint::read_varint(data, &mut p)? as usize;
-    let mut out: Vec<Vec<u8>> = Vec::with_capacity(n.min(1 << 20));
+    let mut out: Vec<u64> = Vec::with_capacity(n.min(1 << 20));
     let mut prev: i64 = 0;
     for i in 0..n {
         let d = crate::varint::read_zigzag(data, &mut p)?;
@@ -282,9 +284,24 @@ fn unpack_pos_delta(data: &[u8]) -> GzResult<Vec<Vec<u8>>> {
         if prev < 0 {
             return Err(GzError::InvalidFile("VCF POS 还原出负值".into()));
         }
-        out.push((prev as u64).to_string().into_bytes());
+        out.push(prev as u64);
     }
     Ok(out)
+}
+
+/// u64 → 十进制写入 `buf`（右对齐尾部），返回切片。等价 `u64::to_string()`。
+fn write_u64_dec(buf: &mut [u8; 20], v: u64) -> &[u8] {
+    let mut i = buf.len();
+    let mut v = v;
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (v % 10) as u8;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    &buf[i..]
 }
 
 pub struct Vcf;
@@ -350,58 +367,94 @@ impl FormatCodec for Vcf {
         let get = |kind: u8| -> &[u8] {
             sections.iter().find(|s| s.kind == kind).map(|s| s.data.as_slice()).unwrap_or(&[])
         };
-        let mut out = Vec::new();
-        if let Some(h) = sections.iter().find(|s| s.kind == vcf_section::HEADER) {
-            out.extend_from_slice(&h.data);
-        }
-        let chrom = unpack_columns(get(vcf_section::CHROM))?;
-        let n = chrom.len();
+        let hdr = sections
+            .iter()
+            .find(|s| s.kind == vcf_section::HEADER)
+            .map(|s| s.data.as_slice())
+            .unwrap_or(&[]);
+        // R4：扁平列解包（偏移表 + 借用数据段），行直接写入 out、零中间缓冲——
+        // 旧逐字段 Vec<Vec<u8>> 方案每 worker 每块 ~86 万次小分配，glibc 每线程
+        // arena 再放大碎片（实测解压 RSS 655MB@32t vs 64MB@1t，随线程线性涨）。
+        let (chrom_off, chrom_data) = unpack_columns_flat(get(vcf_section::CHROM))?;
+        let n = chrom_off.len() - 1;
         // POS：差值数值段（kind 21）优先；老文件/非数值 POS 为文本列（kind 12）
-        let pos_cols: Vec<Vec<u8>> =
-            if let Some(p) = sections.iter().find(|s| s.kind == vcf_section::POS_DELTA) {
-                unpack_pos_delta(&p.data)?
-            } else {
-                unpack_columns(get(vcf_section::POS))?
-            };
-        if pos_cols.len() != n {
+        let pos_vals: Option<Vec<u64>> = match sections.iter().find(|s| s.kind == vcf_section::POS_DELTA) {
+            Some(p) => Some(unpack_pos_values(&p.data)?),
+            None => None,
+        };
+        let (pos_off, pos_data): (Vec<u32>, &[u8]) = match &pos_vals {
+            Some(_) => (Vec::new(), &[]),
+            None => unpack_columns_flat(get(vcf_section::POS))?,
+        };
+        let pos_count = match &pos_vals {
+            Some(v) => v.len(),
+            None => pos_off.len() - 1,
+        };
+        if pos_count != n {
             return Err(GzError::InvalidFile(format!(
                 "VCF POS 列计数 {} 与 CHROM {} 不一致",
-                pos_cols.len(),
-                n
+                pos_count, n
             )));
         }
+        // 8 个固定列之外的列：ID/REF/ALT/QUAL/FILTER/INFO/FORMAT/SAMPLES
         let cols = [
-            pos_cols,
-            unpack_columns(get(vcf_section::ID))?,
-            unpack_columns(get(vcf_section::REF))?,
-            unpack_columns(get(vcf_section::ALT))?,
-            unpack_columns(get(vcf_section::QUAL))?,
-            unpack_columns(get(vcf_section::FILTER))?,
-            unpack_columns(get(vcf_section::INFO))?,
-            unpack_columns(get(vcf_section::FORMAT))?,
-            unpack_columns(get(vcf_section::SAMPLES))?,
+            unpack_columns_flat(get(vcf_section::ID))?,
+            unpack_columns_flat(get(vcf_section::REF))?,
+            unpack_columns_flat(get(vcf_section::ALT))?,
+            unpack_columns_flat(get(vcf_section::QUAL))?,
+            unpack_columns_flat(get(vcf_section::FILTER))?,
+            unpack_columns_flat(get(vcf_section::INFO))?,
+            unpack_columns_flat(get(vcf_section::FORMAT))?,
+            unpack_columns_flat(get(vcf_section::SAMPLES))?,
         ];
+        let mut out = Vec::with_capacity(
+            hdr.len()
+                + chrom_data.len()
+                + pos_data.len()
+                + pos_vals.as_ref().map_or(0, |v| v.len()) * 20
+                + cols.iter().map(|(_, d)| d.len()).sum::<usize>()
+                + n * 24
+                + 64,
+        );
+        out.extend_from_slice(hdr);
+        let mut tmp = [0u8; 20];
         for i in 0..n {
-            let mut fields: Vec<&[u8]> = vec![
-                &chrom[i],
-                &cols[0][i],
-                &cols[1][i],
-                &cols[2][i],
-                &cols[3][i],
-                &cols[4][i],
-                &cols[5][i],
-                &cols[6][i],
-            ];
-            if !cols[7][i].is_empty() {
-                fields.push(&cols[7][i]); // FORMAT
+            let mut wrote = 0usize;
+            // join_bytes 语义的零拷贝展开：首个字段前无 \t，其余字段前置 \t
+            macro_rules! fld {
+                ($s:expr) => {{
+                    if wrote > 0 {
+                        out.push(b'\t');
+                    }
+                    out.extend_from_slice($s);
+                    wrote += 1;
+                }};
             }
-            if !cols[8][i].is_empty() {
-                // 样本列按 \t 再拆分
-                let s = &cols[8][i];
-                let parts: Vec<&[u8]> = s.split(|&b| b == b'\t').collect();
-                fields.extend(parts);
+            fld!(&chrom_data[chrom_off[i] as usize..chrom_off[i + 1] as usize]);
+            match &pos_vals {
+                Some(vals) => {
+                    let dec = write_u64_dec(&mut tmp, vals[i]);
+                    fld!(dec);
+                }
+                None => fld!(&pos_data[pos_off[i] as usize..pos_off[i + 1] as usize]),
             }
-            out.extend_from_slice(&join_bytes(&fields, b'\t'));
+            for c in 0..6 {
+                let (off, data) = &cols[c];
+                fld!(&data[off[i] as usize..off[i + 1] as usize]);
+            }
+            let (fo, fd) = &cols[6]; // FORMAT
+            let fmt = &fd[fo[i] as usize..fo[i + 1] as usize];
+            if !fmt.is_empty() {
+                fld!(fmt);
+            }
+            let (so, sd) = &cols[7]; // SAMPLES
+            let smp = &sd[so[i] as usize..so[i + 1] as usize];
+            if !smp.is_empty() {
+                // 样本列按 \t 再拆分（切片借用，零拷贝）
+                for part in smp.split(|&b| b == b'\t') {
+                    fld!(part);
+                }
+            }
             out.push(b'\n');
         }
         Ok(out)

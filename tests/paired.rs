@@ -14,7 +14,7 @@ fn opts(vb: usize) -> CompressOptions {
         reference: None,
         embed_reference: false,
         fast: false,
-        max_ratio: false,
+        best: false,
     }
 }
 

@@ -102,6 +102,31 @@ pub fn unpack_columns(buf: &[u8]) -> GzResult<Vec<Vec<u8>>> {
     Ok(out)
 }
 
+/// [`unpack_columns`] 的扁平版：返回 (偏移表, 借用 buf 的数据段)，**零逐项分配**。
+/// 行拼装类路径（VCF 解压）每列数万项，逐项 `to_vec` 会造成分配风暴——
+/// 实测 VCF 解压 RSS 随并发 worker 线性涨（~19.5MB/线程，32t 时 655MB）。
+/// 偏移用 u32：单列数据 ≤ 一个 VBlock（≤64MB），足够。
+pub fn unpack_columns_flat<'a>(buf: &'a [u8]) -> GzResult<(Vec<u32>, &'a [u8])> {
+    let mut pos = 0usize;
+    let count = varint::read_varint(buf, &mut pos)? as usize;
+    let mut off: Vec<u32> = Vec::with_capacity(count + 1);
+    off.push(0u32);
+    for i in 0..count {
+        let l = varint::read_varint(buf, &mut pos)? as usize;
+        let last = off[i];
+        let next = u32::try_from(l)
+            .ok()
+            .and_then(|x| last.checked_add(x))
+            .ok_or_else(|| GzError::InvalidFile(format!("列数据越界（第 {i} 项, 需 {l} 字节）")))?;
+        off.push(next);
+    }
+    let end = pos + off[count] as usize;
+    if end > buf.len() {
+        return Err(GzError::InvalidFile(format!("列数据越界（共需 {} 字节）", end - pos)));
+    }
+    Ok((off, &buf[pos..end]))
+}
+
 /// 扫描文本格式（FASTQ/SAM/VCF）中按 `\n` 分隔的记录边界，切出一个 VBlock。
 ///
 /// - 至少返回一个完整行；若 `buf` 中不足一个完整行则返回 0。
