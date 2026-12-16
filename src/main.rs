@@ -1,6 +1,6 @@
 //! `gz` —— 命令行入口（compress / decompress / verify / info），流式 + 并行。
 use clap::{Parser, Subcommand};
-use flate2::read::MultiGzDecoder;
+use genozip_rs::gzreader::PrefetchGzReader;
 use genozip_rs::compress::Strategy;
 use genozip_rs::container::{self, CompressOptions, Stats};
 use genozip_rs::error::{exit, GzError, GzResult};
@@ -325,8 +325,14 @@ fn load_reference(path: &Path) -> GzResult<Reference> {
     Reference::from_fasta_read(std::io::BufReader::with_capacity(1 << 20, file))
 }
 
-fn open_input(path: &Path, kind: InputKind, prog: Option<&IoProgress>) -> GzResult<Box<dyn Read>> {
-    let raw: Box<dyn Read> = if path.as_os_str() == "-" {
+fn open_input(
+    path: &Path,
+    kind: InputKind,
+    prog: Option<&IoProgress>,
+) -> GzResult<Box<dyn Read + Send>> {
+    // Send 约束：GzText 的 PrefetchGzReader 把 raw 移入后台预取线程。File/Stdin 均 Send；
+    // ProgressReader<R> = { inner: R, prog: IoProgress(Arc<Mutex<State>>) }，R: Send 即 Send。
+    let raw: Box<dyn Read + Send> = if path.as_os_str() == "-" {
         Box::new(stdin())
     } else {
         Box::new(File::open(path).map_err(|e| {
@@ -334,13 +340,13 @@ fn open_input(path: &Path, kind: InputKind, prog: Option<&IoProgress>) -> GzResu
         })?)
     };
     // 进度统计原始输入文件字节（在解码层之下），保证与文件总大小一致。
-    let raw: Box<dyn Read> = match prog {
+    let raw: Box<dyn Read + Send> = match prog {
         Some(p) => Box::new(p.wrap(raw)),
         None => raw,
     };
     Ok(match kind {
         InputKind::Plain | InputKind::Raw => raw,
-        InputKind::GzText => Box::new(MultiGzDecoder::new(raw)),
+        InputKind::GzText => Box::new(PrefetchGzReader::new(raw)),
         InputKind::Bam => Box::new(BgzfReader::new(raw)),
     })
 }

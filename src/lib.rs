@@ -15,6 +15,7 @@ pub mod compress;
 pub mod container;
 pub mod dnamodel;
 pub mod error;
+pub mod gzreader;
 pub mod parse;
 pub mod pbwt;
 pub mod progress;
