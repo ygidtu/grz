@@ -6,7 +6,8 @@
 # 方法：把读按文件序切成 N 个连续块（模拟 N 个 VBlock），每块独立建模板+编码+无损验证+LZMA，求和。
 import subprocess, collections, lzma, sys, time, re
 
-BAM = "/mnt/data1/zhang/projects/genozip/genozip-official/bench/rep.bam"
+from pathlib import Path
+BAM = str(Path(__file__).resolve().parents[2] / ".." / "genozip-official" / "bench" / "rep.bam")
 GLOBAL_TOTAL = 2_375_072   # 上一轮全局模板原型实测
 
 t0 = time.time()

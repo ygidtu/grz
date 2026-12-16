@@ -16,9 +16,8 @@ use genozip_rs::reference::Reference;
 use std::io::BufRead;
 use std::time::Instant;
 
-const MM10: &str = "/mnt/data1/ref/mm10/mm10.fa";
-const MOUSE_FQ: &str =
-    "/mnt/data1/zhang/projects/genozip/genozip-rs/.bench/mouse_rnaseq_1.fq.gz";
+const MM10: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../../ref/mm10/mm10.fa");
+const MOUSE_FQ: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/.bench/mouse_rnaseq_1.fq.gz");
 
 fn base2(b: u8) -> u8 {
     match b {

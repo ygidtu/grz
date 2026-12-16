@@ -11,7 +11,7 @@ const LZMA_BASELINE: f64 = 2_876_244.0;
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let path = std::env::args()
         .nth(1)
-        .unwrap_or_else(|| "/mnt/data1/zhang/projects/genozip/genozip-official/bench/rep.bam".into());
+        .unwrap_or_else(|| concat!(env!("CARGO_MANIFEST_DIR"), "/../genozip-official/bench/rep.bam").into());
     let buf = std::fs::read(&path)?;
     let data = parse_bam(&buf)?;
     let recs = &data.records;

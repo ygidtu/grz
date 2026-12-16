@@ -40,12 +40,12 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd "$SCRIPT_DIR/../.." && pwd)"
 
 GRZ_BIN=${GRZ_BIN:-$REPO/target/release/grz}
-GENOZIP_BIN=${GENOZIP_BIN:-/mnt/data1/zhang/projects/genozip/genozip-official/env-15.0.11/bin/genozip}
-GTZ_BIN=${GTZ_BIN:-/mnt/data1/zhang/projects/genozip/gtz/gtz}
+GENOZIP_BIN=${GENOZIP_BIN:-$REPO/../genozip-official/env-15.0.11/bin/genozip}
+GTZ_BIN=${GTZ_BIN:-$REPO/../gtz/gtz}
 SAMTOOLS=${SAMTOOLS:-samtools}
 HYPERFINE=${HYPERFINE:-hyperfine}
 BENCH_DIR=${BENCH_DIR:-$REPO/.bench}
-BAM_SAMPLE=${BAM_SAMPLE:-/mnt/data1/zhang/projects/genozip/genozip-official/bench/rep.bam}
+BAM_SAMPLE=${BAM_SAMPLE:-$REPO/../genozip-official/bench/rep.bam}
 BENCH_VCF=${BENCH_VCF:-/tmp/opencode/bp_1m.vcf}
 THREADS=${BENCH_THREADS:-32}
 XZ_LEVEL=${XZ_LEVEL:-9}

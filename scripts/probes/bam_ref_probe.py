@@ -3,7 +3,8 @@
 # 对照 genozip 的 SQBITMAP+SEQMIS 机制。不预设结论，只出原始计数 + 粗估字节。
 import subprocess, collections
 
-BAM = "/mnt/data1/zhang/projects/genozip/genozip-official/bench/rep.bam"
+from pathlib import Path
+BAM = str(Path(__file__).resolve().parents[2] / ".." / "genozip-official" / "bench" / "rep.bam")
 p = subprocess.run(["samtools", "view", "-F", "4", BAM], capture_output=True, text=True)
 
 groups = collections.defaultdict(list)   # (rname,pos) -> [seq,...]

@@ -5,7 +5,8 @@
 import subprocess, lzma, time
 from collections import OrderedDict
 
-BAM = "/mnt/data1/zhang/projects/genozip/genozip-official/bench/rep.bam"
+from pathlib import Path
+BAM = str(Path(__file__).resolve().parents[2] / ".." / "genozip-official" / "bench" / "rep.bam")
 SEQ_TABLE = "=ACMGRSVTWYHKDBN"
 GRZ_SEQ = 2_891_248
 

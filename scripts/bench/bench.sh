@@ -12,8 +12,8 @@
 #   ./bench.sh --fair            正式公平对比（grz vs genozip，见下）
 #
 # --fair 方法论（与门禁模式的区别）:
-#   - 档位对齐：default↔default、fast↔grz（无旗标，2026-12-15 撤 --fast）/genozip --fast、
-#     best↔grz --best/genozip --best（grz 参数 2026-12-15 前名 --max-ratio）；
+#   - 档位对齐：default↔default、best↔grz --best/genozip --best（grz 参数 2026-12-15
+#     前名 --max-ratio）；fast 模式 2026-12-15 退役（grz --fast 旗标同日撤销）；
 #   - 双向计时：压缩与解压都计时（/usr/bin/time -v → wall/user/sys/峰值RSS）；
 #   - warm-up 1 轮（round=0，不入统计）+ 计时轮（default 5 轮、fast/best 3 轮）；
 #   - 同一轮内两工具交替执行（奇数轮反序），抵消机器负载漂移；
@@ -22,7 +22,7 @@
 #     VCF 用 grz -p 对齐 genozip 的纯文本还原；
 #   - genozip 压缩带 --no-test（计时与验证分离，grz 默认亦不做解压自检）。
 #
-# 环境（默认指向本机布局）:
+# 环境（默认按仓库位置推导本机布局，环境变量可覆盖）:
 #   GRZ_BIN GENOZIP_BIN GTZ_BIN SAMTOOLS REF_MM10 REF_HG38
 #   BENCH_THREADS(32) BENCH_REPEATS(2)
 #   TOOLS=grz,genozip,gtz,cram  DATASETS=...  MODES=fastq_noref,fastq_ref,bam_noref,bam_ref
@@ -36,13 +36,13 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd "$SCRIPT_DIR/../.." && pwd)"
 
 GRZ_BIN=${GRZ_BIN:-$REPO/target/release/grz}
-GENOZIP_BIN=${GENOZIP_BIN:-/mnt/data1/zhang/projects/genozip/genozip-official/env-15.0.11/bin/genozip}
-GTZ_BIN=${GTZ_BIN:-/mnt/data1/zhang/projects/genozip/gtz/gtz}
+GENOZIP_BIN=${GENOZIP_BIN:-$REPO/../genozip-official/env-15.0.11/bin/genozip}
+GTZ_BIN=${GTZ_BIN:-$REPO/../gtz/gtz}
 SAMTOOLS=${SAMTOOLS:-samtools}
-REF_MM10=${REF_MM10:-/mnt/data1/ref/mm10/mm10.fa}
-REF_HG38=${REF_HG38:-/mnt/data1/ref/gencode/v49/human/GRCh38.p14.genome.fa}
+REF_MM10=${REF_MM10:-$REPO/../../../../ref/mm10/mm10.fa}
+REF_HG38=${REF_HG38:-$REPO/../../../../ref/gencode/v49/human/GRCh38.p14.genome.fa}
 BENCH_DIR=${BENCH_DIR:-$REPO/.bench}
-BAM_SAMPLE=${BAM_SAMPLE:-/mnt/data1/zhang/projects/genozip/genozip-official/bench/rep.bam}
+BAM_SAMPLE=${BAM_SAMPLE:-$REPO/../genozip-official/bench/rep.bam}
 
 THREADS=${BENCH_THREADS:-32}
 REPEATS=${BENCH_REPEATS:-2}
@@ -53,7 +53,7 @@ BASELINE="$SCRIPT_DIR/results/baseline.csv"
 
 # --fair 专用配置
 FAIR_DATASETS=${FAIR_DATASETS:-atac_nextseq,mouse_rnaseq,wgs_aviti,orf,rep_bam,vcf_1m}
-FAIR_MODES=${FAIR_MODES:-default,fast,best}
+FAIR_MODES=${FAIR_MODES:-default,best}
 FAIR_ROUNDS=${BENCH_FAIR_ROUNDS:-5}
 FAIR_ROUNDS_ALT=${BENCH_FAIR_ROUNDS_ALT:-3}
 
@@ -283,10 +283,8 @@ PYEOF
 #   plain_bytes,comp_bytes,ratio,wall_s,user_s,sys_s,rss_mb,integrity,note
 FAIR_CSV_HEADER="tool,dataset,mode,direction,round,plain_bytes,comp_bytes,ratio,wall_s,user_s,sys_s,rss_mb,integrity,note"
 
-# grz fast 模式：--fast 旗标 2026-12-15 撤销（非 BAM 默认即 probe-then-fix，有效面仅
-# BAM ≤1GiB 且 R2b 判边际）→ grz 不传旗标，配对语义 = "grz 默认 ↔ genozip --fast"
-fair_flags_grz() { case "$1" in fast) echo "" ;; best) echo "--best" ;; *) echo "" ;; esac; }
-fair_flags_gz()  { case "$1" in fast) echo "--fast" ;; best) echo "--best" ;; *) echo "" ;; esac; }
+fair_flags_grz() { case "$1" in best) echo "--best" ;; *) echo "" ;; esac; }
+fair_flags_gz()  { case "$1" in best) echo "--best" ;; *) echo "" ;; esac; }
 fair_rounds_for() { case "$1" in default) echo "$FAIR_ROUNDS" ;; *) echo "$FAIR_ROUNDS_ALT" ;; esac; }
 
 # 从 /usr/bin/time -v 日志提取 user/sys/RSS（注意：-v 输出行首有制表符）

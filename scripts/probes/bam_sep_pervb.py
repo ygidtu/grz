@@ -5,7 +5,8 @@
 import subprocess, collections, lzma, sys, time, re
 from collections import Counter
 
-BAM = "/mnt/data1/zhang/projects/genozip/genozip-official/bench/rep.bam"
+from pathlib import Path
+BAM = str(Path(__file__).resolve().parents[2] / ".." / "genozip-official" / "bench" / "rep.bam")
 GRZ_SEQ = 2_891_248          # grz 现状 SEQ_PACKED 实测
 SEQ_TABLE = b"=ACMGRSVTWYHKDBN"
 MATCH, DELTA, LIT = 0, 1, 2

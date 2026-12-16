@@ -5,7 +5,8 @@
 #       POS/RNAME 本就在 BAM（单独存），故 token 流不重复编码位置——等价于 grz 的 SEQ 列编码。
 import subprocess, collections, lzma, sys, time
 
-BAM = "/mnt/data1/zhang/projects/genozip/genozip-official/bench/rep.bam"
+from pathlib import Path
+BAM = str(Path(__file__).resolve().parents[2] / ".." / "genozip-official" / "bench" / "rep.bam")
 GRZ_SEQ_PACKED = 2_876_244      # grz 现状 SEQ 列（4bit+xz2lzma，全 45.78M 碱基）
 GENOZIP_SEQ_TOTAL = 2_000_000   # genozip 序列总成本量级（NONREF 1.48M + mapped ~0.5M）
 

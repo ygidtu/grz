@@ -428,14 +428,18 @@ pub fn compress_stream<R: Read, W: Write>(
     let mut t_scan = std::time::Duration::ZERO;
     let mut t_probe = std::time::Duration::ZERO;
     let mut t_flush = std::time::Duration::ZERO;
+    // B2（R5 归因）：other 相细分——read = 补料循环（BufReader→MultiGzDecoder 串行
+    // inflate→文件）；copy = 块边界切分的 to_vec 拷贝。resid = 其余循环开销。
+    let mut t_read = std::time::Duration::ZERO;
+    let mut t_copy = std::time::Duration::ZERO;
 
     loop {
-        let t_iter = std::time::Instant::now();
         // R1（填-扫分离）：缓冲填满到 scan_threshold 再扫。旧逻辑每轮补 64KB 后
         // 就从偏移 0 全缓冲重扫（scan_vblock 对部分缓冲一律返回 0），每块总扫描量
         // = vblock²/128KB（4MB 档 32× 冗余），实测串行 scan 曾占大 FASTQ wall 的
         // 55–62%。三个 scan（FASTQ/文本/BAM）都取「越过 max_bytes 的第一个记录
         // 边界」，span 与多余尾部缓冲无关 → 输出字节级不变。
+        let t_r = std::time::Instant::now();
         while !at_eof && buf.len() < scan_threshold {
             let n = reader.read(&mut scratch).map_err(GzError::Io)?;
             if n == 0 {
@@ -444,6 +448,7 @@ pub fn compress_stream<R: Read, W: Write>(
             }
             buf.extend_from_slice(&scratch[..n]);
         }
+        t_read += t_r.elapsed();
         let t_s = std::time::Instant::now();
         let span = fmt.scan_vblock(&buf, opts.vblock_bytes, at_eof)?;
         t_scan += t_s.elapsed();
@@ -461,10 +466,12 @@ pub fn compress_stream<R: Read, W: Write>(
             }
             continue;
         }
+        let t_c = std::time::Instant::now();
         let input = std::mem::take(&mut buf);
         let (input, rest) = input.split_at(span.bytes);
         let input = input.to_vec();
         buf = rest.to_vec();
+        t_copy += t_c.elapsed();
 
         // 首块探测（在任何并行 flush 之前完成，保证确定性、无竞态）。
         // R6：只在**前缀子段**上探测（≤ PROBE_SAMPLE_BYTES，记录边界对齐）——探测
@@ -506,7 +513,6 @@ pub fn compress_stream<R: Read, W: Write>(
             )?;
             t_flush += t_f.elapsed();
         }
-        let _ = t_iter;
         if at_eof && buf.is_empty() {
             break;
         }
@@ -528,13 +534,17 @@ pub fn compress_stream<R: Read, W: Write>(
     }
     if timing {
         let wall = t_start.elapsed();
+        let other = wall - t_scan - t_probe - t_flush;
         eprintln!(
-            "grz-timing: wall={:.2}s scan={:.2}s probe={:.2}s flush(并行编码+写)={:.2}s other={:.2}s",
+            "grz-timing: wall={:.2}s scan={:.2}s probe={:.2}s flush(并行编码+写)={:.2}s other={:.2}s (read={:.2}s copy={:.2}s resid={:.2}s)",
             wall.as_secs_f64(),
             t_scan.as_secs_f64(),
             t_probe.as_secs_f64(),
             t_flush.as_secs_f64(),
-            (wall - t_scan - t_probe - t_flush).as_secs_f64()
+            other.as_secs_f64(),
+            t_read.as_secs_f64(),
+            t_copy.as_secs_f64(),
+            (other - t_read - t_copy).as_secs_f64()
         );
     }
 

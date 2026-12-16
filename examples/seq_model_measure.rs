@@ -30,7 +30,7 @@ fn run_model(stream: &[u8], order: usize) -> f64 {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let path = std::env::args().nth(1).unwrap_or_else(|| {
-        "/mnt/data1/zhang/projects/genozip/genozip-official/bench/rep.bam".into()
+        concat!(env!("CARGO_MANIFEST_DIR"), "/../genozip-official/bench/rep.bam").into()
     });
     let buf = std::fs::read(&path)?;
     let data = parse_bam(&buf)?;
