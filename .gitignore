@@ -22,3 +22,6 @@
 
 # bench 运行产物（baseline.csv 入库，runs/ 不入库）
 scripts/bench/results/runs/
+
+# 测试与对账工作产物(不入库)
+.work/
