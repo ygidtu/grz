@@ -1,6 +1,6 @@
 [package]
 name = "genozip-rs"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "教学用基因组数据压缩/解压工具（借鉴 genozip 的分块+列式转置+专用编码+通用压缩思想，自研容器格式）"
 license = "MIT"

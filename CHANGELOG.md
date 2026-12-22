@@ -1,4 +1,4 @@
-## [Unreleased]
+## [0.3.0] - 2026-12-22
 
 ### Added
 - **BAM 数据自建参考（self-ref）= 默认**（`0a585fa`，同轮反转去 flag）：逐 VBlock 首读模板库（`SEQ_TMPL`=67，ASCII 列式、首现序）+ per-record 差分（`SEQ`=61：SR_LIT/SR_MATCH/SR_DELTA）+ 扁平流（`SEQ_PACKED`=65：unmapped + 长度不符）。**无 flag、无外部基因组**（解压 `bam_reconstruct` 按 SEQ_TMPL 自动识别）。机制 = genozip REF_INTERNAL（数据自建参考、单遍 first-read-as-reference）。编码修复：unmapped 从 blob 分流入扁平流 + 模板 ASCII（比 4bit 小 ~17%）。rep.bam 实测总 −5.4%（7,740,855→7,323,219，18.13x）、序列 −14.5%；稀疏合成（1.00 reads/pos）−5.6%——重复率全区间赢、机制对重复率不敏感，故转默认、删 `--self-ref` flag（`Bam` 全序列 codec 留作旧文件解压）。verify 无损（32 VBlock/513 Section）+ 103 单测。
@@ -24,6 +24,19 @@
 - **BAM 压缩峰值内存 30GB → ~9GB（32 线程）**：① 参考加载改流式逐行解析（`Reference::from_fasta_read`，与 `from_fasta` 语义一致含 CRLF/末行无换行/空行等价性测试）——消除"全量读入+解析副本"的 2× 峰值（3.2GB 参考 6.4GB → 3.3GB）；② 内嵌参考解压路径同样改流式（zstd stream 解码 → 逐行解析）；③ 自适应 VBlock 上限 64→16MB（每任务流水线内存随 VBlock 线性涨）。实测 12.5M 记录 BAM × 人参考：4MB VBlock 5.6GB、16MB 9.0GB。
 - **BAM 压缩死循环（回归自 0.2.0 的 VBlock 扫描修复）**：`bam_scan` 块满 break 后误入"需要更多输入"分支返回空 span——调用方永不消费缓冲、缓冲无限增长、CPU 100% 空转（40MB 样本 >900s 无输出）。现块满必须返回 span；新增扫描器单测 + 多 VBlock 端到端往返测试（此前单元测试未覆盖流式块满路径）。
 - `info` 的压缩器/codec 名显示：补 lzma(5)、bzip2(6)、monochar(4) 映射（此前 LZMA/Monochar 胜出的 section 显示 "?"）。
+
+### Changed
+- **档位参数治理**：`--max-ratio` 改名 **`--best`**（语义 = 最高比率档，输出与旧名逐字节一致）；`--fast` 从用户面撤销（probe-then-fix 保留为内部机制：非 BAM 全格式默认、>1GiB BAM 自动启用）；bench fast 模式退役。
+- **probe-then-fix 默认化**（R2a）：非 BAM 全格式首块 1MB 子段探测胜者、后续单路编码（BAM 排除——实测体积税 +5.54% 不值）。体积税 default ≤0.016%、best ≤0.21%；CPU：atac/mouse 反超 genozip。
+
+### Performance
+- **R1 填-扫分离**（`compress_stream`）：修每块二次方重扫，orf scan 3.6→0.08s；6 数据集 `.grz` 逐字节不变，压缩 wall 自比 −48~−57%。
+- **R3 BGZF 成员并行**（`bam.rs` libdeflate + `OutFlavor::BgzfMember`）：BAM 解压 4.29→1.42s（−67%），较 genozip 从 +91% 落后变 −46% 领先；还原 BGZF 体积 +1.6%（genozip +3.5%）。
+- **R4 VCF 解压内存**：`unpack_columns_flat` 扁平化（偏移表+借用数据+行直写），32t RSS 686→155MB、wall 0.83→0.34s（genozip 198MB）。
+- **R6 VBlock 恒 16MB + 首块探测 1MB 子段采样**：每块固定开销摊薄，大文件压缩 CPU 近半；体积 vs genozip：atac −15.9% / vcf −8.1% / mouse −2.4% / wgs −1.3% / orf +2.1% / bam +10.1%。配套修解压墙钟回归三处：块内 section 并行解码、收尾 member 复用（不再无条件重压末块）、`serialize_sections` 扁平化。
+- **R9 libbsc LZP 16/128**（对齐 genozip `codec_bsc.c` 调用参数）：5 个受影响数据集体积全降（−0.14~−0.88%），零回退。
+- **R5 大文件输入线**：`gzreader.rs` 新增 libdeflate 多成员 gzip 流式读取器（正向最早 trailer 定界、×8 倍增补料）+ `PrefetchGzReader` 后台预取（4MB 分块、回程缓冲池复用）；big_mouse（531MB、8 成员）read 相 2.20→0.87–0.96s、压缩 wall 6.7→5.32–5.44s。
+- **工程收尾（本版主体）**：压缩/解压有界流式窗口（8/16）+ 在途批次，读/编码(解码)/写出重叠，不再整文件攒批；解压输出 gzip 由每 VBlock(16MB) 一成员改为 1MiB 成员、rayon 并行（multi-member 合法，默认 level 保持 6，5 个 FASTQ 还原体积为 genozip 的 92–97%）；明文 md5 与 写盘+文件 xxh3 拆两级专用线程；压缩侧流式 XXH3 去整块副本；线程局部复用 libdeflate Compressor；BAM `bgzf_members` 64KiB 分块并行；解压命令把 rayon 池钉到 `--threads`。7 数据集 `.grz` 逐字节不变、无损/verify/内容 md5 全过、`cargo test` 181/0。实测（32t 同窗）：big_mouse 压缩 6.58→4.27s、RSS 2563→1398MB、CPU 79.5→24.0s（反超 genozip 4.93s/1424MB）；解压墙钟较上版 −10~−30%（wgs/orf/rep_bam/vcf 已快于 genozip；atac/mouse/big_mouse 仍慢约 7–33%，解压 CPU 在 FASTQ/BAM 多数偏高）。已知差距与定位见 README。
 
 ## [0.2.0] - 2026-12-08
 
