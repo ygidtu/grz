@@ -40,7 +40,32 @@ cargo test --release           # 181 passed / 1 ignored
 cargo clippy --release
 ```
 
-含 C 加速后端（libdeflate、zstd 自带 C 源码、vendored libbsc），构建需 C/C++ 工具链（`cc`、`g++`）。支持 Linux x86_64 / macOS arm64 / Windows x86_64；musl 静态构建见 `.cargo/config.toml`。
+含 C 加速后端（libdeflate、zstd 自带 C 源码、vendored libbsc），构建需 C/C++ 工具链（`cc`、`g++`）。
+
+## 跨平台构建（实测验证过的方法）
+
+> 2026-12-22 修正：早期（0.1.0 时代，项目只有 C 依赖）`musl-gcc` 静态构建可用；引入 vendored libbsc（**C++**，2026-12-10）后该路线失效——静态 musl 链接需要 `libstdc++.a`，musl-gcc 只能借用宿主 glibc 的 libstdc++（本机缺失且 ABI 不兼容），报 `cannot find -lstdc++`。此前 README 的 musl 说明为过时声明，以本节为准。
+
+**Linux x86_64（glibc 动态）**
+```bash
+cargo build --release          # 产物 target/release/grz
+```
+
+**Linux 静态 musl（x86_64 / aarch64，实测可行）**——需 zig 提供静态 libc++（libbsc 是 C++）：
+```bash
+# 一次性环境准备
+rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
+python3 -m pip install --user ziglang          # zig 以 python 模块分发
+cargo install cargo-zigbuild                   # 或从 rust-cross/cargo-zigbuild releases 装预编译
+
+# 构建（zigbuild 经环境变量覆盖 linker，不依赖 .cargo/config.toml）
+cargo zigbuild --release --target x86_64-unknown-linux-musl    # 或 aarch64-unknown-linux-musl
+# 产物 target/<target>/release/grz：静态链接、无运行时依赖（file: "statically linked"）
+```
+
+实测记录（0.3.0，2026-12-22）：x86_64 musl 产物在本机跑通 compress/decompress、内容 md5 无损；与 glibc 构建产出的 `.grz` **逐字节一致**；解压 glibc 版产物正常。aarch64 musl 已产出静态二进制并通过 `file` 校验，**未做运行验证**（本机无 qemu-user）。
+
+**macOS / Windows**：Rust target 可安装，但**本仓库从未实际验证过**这两个平台的构建与运行，不在此承诺。
 
 ## 使用
 

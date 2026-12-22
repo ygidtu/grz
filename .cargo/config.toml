@@ -1,3 +1,6 @@
-
-[target.x86_64-unknown-linux-musl]
-linker = "musl-gcc"
+# linker 配置说明：musl 目标不要用 musl-gcc。
+#
+# vendored libbsc 是 C++，静态 musl 链接需要静态 libc++（libstdc++），
+# musl-gcc（宿主 gcc 包装）无法提供，会在链接期报 `cannot find -lstdc++`。
+# 正确做法：cargo zigbuild（zig 自带 musl libc + 静态 libc++），见 README「跨平台构建」。
+# cargo zigbuild 通过环境变量覆盖 linker，无需在此配置。
