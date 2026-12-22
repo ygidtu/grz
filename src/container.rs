@@ -1,8 +1,9 @@
 //! 容器格式层：自研 .grz 文件布局 + **流式**压缩/解压/校验/元数据编排 + rayon 并行分块。
 //!
 //! 借鉴 genozip 分层（文件 → VBlock → 字段 Section → 专用 coder → 通用压缩 → 分块摘要 → Footer 索引），
-//! 但字节布局**原创**，不与 genozip 兼容。压缩器按 VBlock 流式处理，峰值内存约 `threads × vblock_bytes`，
-//! 不会把整个文件读入内存。
+//! 但字节布局**原创**，不与 genozip 兼容。压缩器按 VBlock 流式处理，在途批次有界
+//! （[`COMPRESS_WINDOW_MAX`]，见 [`compress_stream`]），峰值内存约 `min(threads, 窗口) × vblock_bytes × ~10`
+//! （系数为各压缩器工作区），不会把整个文件读入内存。
 use crate::coder::Codec;
 use crate::compress::{Compressor, Strategy};
 use crate::error::{GzError, GzResult};
@@ -337,12 +338,16 @@ fn encode_vblock(
     winners: Option<&HashMap<u8, (Codec, Compressor)>>,
 ) -> GzResult<(Vec<u8>, u64)> {
     let sections = fmt.to_sections(input)?;
+    let nsections = sections.len();
     let mut body = Vec::new();
-    let mut digest_in = Vec::new();
-    for sec in &sections {
+    // 分块 digest：XXH3 流式 `update` 与「把全部 section 连接后一次性摘要」逐位等价
+    // （见 tests 的 xxh3_stream_eq_concat），因此可省掉旧实现里的 `digest_in` 全块
+    // 副本——16MB VBlock 下每个并行 worker 少 16MB 峰值（32 线程即 512MB）。
+    let mut hx = Xxh3::new();
+    for sec in sections {
         let (codec, comp, payload) =
             compress_section_candidates(&sec.data, sec.kind, &opts.strategy, winners, opts.level, opts.best)?;
-        digest_in.extend_from_slice(&sec.data);
+        hx.update(&sec.data);
         body.push(sec.kind);
         body.push(codec.id());
         body.push(comp.id());
@@ -351,19 +356,26 @@ fn encode_vblock(
         put_u32(&mut body, crc32(&payload));
         body.extend_from_slice(&payload);
     }
-    let digest = xxh3(&digest_in);
+    let digest = hx.digest();
     let mut vb = Vec::new();
     vb.extend_from_slice(VB_MAGIC);
     put_u32(&mut vb, vblock_i);
     put_u32(&mut vb, num_records);
     put_u64(&mut vb, digest);
-    put_u16(&mut vb, sections.len() as u16);
+    put_u16(&mut vb, nsections as u16);
     vb.extend_from_slice(&body);
     Ok((vb, digest))
 }
 
 // ------------------------- 流式压缩 -------------------------
 
+/// 压缩侧在途 VBlock 批次上限（R7-3）。
+///
+/// 旧实现按 `batch.len() >= threads` 攒批：32 线程 × 16MB VBlock = 531MB 明文一次驻留，
+/// 叠加各 worker 的压缩器工作区（libbsc/zstd/brotli 各约 5–10× 段长）后，big_mouse 压缩
+/// 峰值 RSS 2.6–2.9GB、约 100 万次缺页 → sys 19–32s。窗口取 8 实测 RSS 1.29GB、sys 3.0s，
+/// 且 wall 同时下降（编码与读/摘要重叠）。峰值内存 ≈ 窗口 × VBlock × ~10。
+const COMPRESS_WINDOW_MAX: usize = 8;
 pub fn compress_stream<R: Read, W: Write>(
     mut reader: R,
     mut writer: W,
@@ -422,129 +434,159 @@ pub fn compress_stream<R: Read, W: Write>(
     let mut batch: Vec<(u32, u32, Vec<u8>)> = Vec::new();
     // probe-then-fix 选择器：首块探测出的 kind→胜者压缩器（只读，供后续块单路编码）。
     let mut winners: Option<HashMap<u8, (Codec, Compressor)>> = None;
+    let window = threads.clamp(1, COMPRESS_WINDOW_MAX);
     // 分阶段计时（GRZ_TIMING=1 时输出；常规运行近零开销）
     let timing = std::env::var_os("GRZ_TIMING").is_some();
     let t_start = std::time::Instant::now();
     let mut t_scan = std::time::Duration::ZERO;
     let mut t_probe = std::time::Duration::ZERO;
-    let mut t_flush = std::time::Duration::ZERO;
+    let mut t_hash = std::time::Duration::ZERO;
+    let mut t_harvest = std::time::Duration::ZERO;
     // B2（R5 归因）：other 相细分——read = 补料循环（BufReader→MultiGzDecoder 串行
     // inflate→文件）；copy = 块边界切分的 to_vec 拷贝。resid = 其余循环开销。
     let mut t_read = std::time::Duration::ZERO;
     let mut t_copy = std::time::Duration::ZERO;
 
-    loop {
-        // R1（填-扫分离）：缓冲填满到 scan_threshold 再扫。旧逻辑每轮补 64KB 后
-        // 就从偏移 0 全缓冲重扫（scan_vblock 对部分缓冲一律返回 0），每块总扫描量
-        // = vblock²/128KB（4MB 档 32× 冗余），实测串行 scan 曾占大 FASTQ wall 的
-        // 55–62%。三个 scan（FASTQ/文本/BAM）都取「越过 max_bytes 的第一个记录
-        // 边界」，span 与多余尾部缓冲无关 → 输出字节级不变。
-        let t_r = std::time::Instant::now();
-        while !at_eof && buf.len() < scan_threshold {
-            let n = reader.read(&mut scratch).map_err(GzError::Io)?;
-            if n == 0 {
-                at_eof = true;
-                break;
-            }
-            buf.extend_from_slice(&scratch[..n]);
+    // R7-3 流水线：**至多一批在途**。旧 flush_batch 是同步屏障——主线程读+扫+md5
+    // （big_mouse 实测串行 2.7s，其中 md5/xxh3 1.2s）与并行编码（2.1s）相加。现在编码在
+    // 后台线程里跑（同一个 rayon 池），主线程继续读/扫/摘要攒下一批；批次结果按 FIFO
+    // 收割后写出 → 写出顺序、Footer 索引与 .grz 字节完全不变。
+    let scope = std::thread::scope(|s| -> GzResult<()> {
+        let mut inflight: Option<InFlightBatch<'_>> = None;
+        macro_rules! dispatch {
+            () => {
+                if !batch.is_empty() {
+                    let recs: Vec<(u32, u32)> = batch.iter().map(|(i, r, _)| (*i, *r)).collect();
+                    let enc_batch = std::mem::take(&mut batch);
+                    // winners 只在首块探测时建立、之后只读；按值克隆（≤10 个 Copy 枚举，
+                    // 每批一次）避免跨线程借用与首块赋值的生命周期冲突。
+                    let w = winners.clone();
+                    // 先收割上一批（唯一的阻塞点），再派出新批 → 读/摘要与编码重叠。
+                    let t_w = std::time::Instant::now();
+                    if let Some((prev_recs, prev)) = inflight.take() {
+                        harvest_batch(prev, prev_recs, &mut writer, &mut index, &mut out_pos, &mut stats)?;
+                    }
+                    t_harvest += t_w.elapsed();
+                    inflight =
+                        Some((recs, s.spawn(move || encode_batch(&enc_batch, fmt, opts, w.as_ref()))));
+                }
+            };
         }
-        t_read += t_r.elapsed();
-        let t_s = std::time::Instant::now();
-        let span = fmt.scan_vblock(&buf, opts.vblock_bytes, at_eof)?;
-        t_scan += t_s.elapsed();
-        if span.bytes == 0 {
-            if at_eof {
-                break;
-            }
-            // 巨记录（单条 > vblock_bytes）：缓冲已满仍无完整记录——强制再读一块
-            // 保证进步（旧逻辑的每轮 64KB 追加天然满足，此处显式保留）。
-            let n = reader.read(&mut scratch).map_err(GzError::Io)?;
-            if n == 0 {
-                at_eof = true;
-            } else {
+
+        loop {
+            // R1（填-扫分离）：缓冲填满到 scan_threshold 再扫。旧逻辑每轮补 64KB 后
+            // 就从偏移 0 全缓冲重扫（scan_vblock 对部分缓冲一律返回 0），每块总扫描量
+            // = vblock²/128KB（4MB 档 32× 冗余），实测串行 scan 曾占大 FASTQ wall 的
+            // 55–62%。三个 scan（FASTQ/文本/BAM）都取「越过 max_bytes 的第一个记录
+            // 边界」，span 与多余尾部缓冲无关 → 输出字节级不变。
+            let t_r = std::time::Instant::now();
+            while !at_eof && buf.len() < scan_threshold {
+                let n = reader.read(&mut scratch).map_err(GzError::Io)?;
+                if n == 0 {
+                    at_eof = true;
+                    break;
+                }
                 buf.extend_from_slice(&scratch[..n]);
             }
-            continue;
-        }
-        let t_c = std::time::Instant::now();
-        let input = std::mem::take(&mut buf);
-        let (input, rest) = input.split_at(span.bytes);
-        let input = input.to_vec();
-        buf = rest.to_vec();
-        t_copy += t_c.elapsed();
-
-        // 首块探测（在任何并行 flush 之前完成，保证确定性、无竞态）。
-        // R6：只在**前缀子段**上探测（≤ PROBE_SAMPLE_BYTES，记录边界对齐）——探测
-        // 成本从此与 vblock 尺寸解耦（旧行为 ∝ 块大小：vb16 首块全评估 3.1s，
-        // 卡死大块策略）。同质数据上子段胜者 ≈ 全块胜者（probe-then-fix 实测体积代价
-        // ≤0.016%）；子段取不到边界（巨记录）时回退全块。
-        if opts.fast && winners.is_none() {
-            let t_p = std::time::Instant::now();
-            let probe_in: &[u8] = if input.len() > PROBE_SAMPLE_BYTES {
-                match fmt.scan_vblock(&input, PROBE_SAMPLE_BYTES, false) {
-                    Ok(sp) if sp.bytes > 0 => &input[..sp.bytes],
-                    _ => &input[..],
+            t_read += t_r.elapsed();
+            let t_s = std::time::Instant::now();
+            let span = fmt.scan_vblock(&buf, opts.vblock_bytes, at_eof)?;
+            t_scan += t_s.elapsed();
+            if span.bytes == 0 {
+                if at_eof {
+                    break;
                 }
-            } else {
-                &input[..]
-            };
-            winners = Some(probe_selectors(probe_in, None, fmt, opts)?);
-            t_probe += t_p.elapsed();
-        }
+                // 巨记录（单条 > vblock_bytes）：缓冲已满仍无完整记录——强制再读一块
+                // 保证进步（旧逻辑的每轮 64KB 追加天然满足，此处显式保留）。
+                let n = reader.read(&mut scratch).map_err(GzError::Io)?;
+                if n == 0 {
+                    at_eof = true;
+                } else {
+                    buf.extend_from_slice(&scratch[..n]);
+                }
+                continue;
+            }
+            let t_c = std::time::Instant::now();
+            let input = std::mem::take(&mut buf);
+            let (input, rest) = input.split_at(span.bytes);
+            let input = input.to_vec();
+            buf = rest.to_vec();
+            t_copy += t_c.elapsed();
 
-        file_hash.update(&input);
-        content_md5.update(&input);
-        stats.original_size += input.len() as u64;
-        stats.record_count += span.records as u64;
+            // 首块探测（在任何并行编码之前完成，保证确定性、无竞态）。
+            // R6：只在**前缀子段**上探测（≤ PROBE_SAMPLE_BYTES，记录边界对齐）——探测
+            // 成本从此与 vblock 尺寸解耦（旧行为 ∝ 块大小：vb16 首块全评估 3.1s，
+            // 卡死大块策略）。同质数据上子段胜者 ≈ 全块胜者（probe-then-fix 实测体积代价
+            // ≤0.016%）；子段取不到边界（巨记录）时回退全块。
+            if opts.fast && winners.is_none() {
+                let t_p = std::time::Instant::now();
+                let probe_in: &[u8] = if input.len() > PROBE_SAMPLE_BYTES {
+                    match fmt.scan_vblock(&input, PROBE_SAMPLE_BYTES, false) {
+                        Ok(sp) if sp.bytes > 0 => &input[..sp.bytes],
+                        _ => &input[..],
+                    }
+                } else {
+                    &input[..]
+                };
+                winners = Some(probe_selectors(probe_in, None, fmt, opts)?);
+                t_probe += t_p.elapsed();
+            }
 
-        batch.push((vb_i, span.records as u32, input));
-        vb_i += 1;
-        if batch.len() >= threads {
-            let t_f = std::time::Instant::now();
-            flush_batch(
-                &mut writer,
-                &mut batch,
-                fmt,
-                opts,
-                winners.as_ref(),
-                &mut index,
-                &mut out_pos,
-                &mut stats,
-            )?;
-            t_flush += t_f.elapsed();
+            // R7-2：明文 md5 与文件 xxh3 仍在主线程按序更新（md5 是顺序摘要，不能分块
+            // 拼接），但**不再与编码串行**——编码已在后台线程，摘要与在途批次重叠。
+            let t_h = std::time::Instant::now();
+            file_hash.update(&input);
+            content_md5.update(&input);
+            t_hash += t_h.elapsed();
+            stats.original_size += input.len() as u64;
+            stats.record_count += span.records as u64;
+
+            batch.push((vb_i, span.records as u32, input));
+            vb_i += 1;
+            if batch.len() >= window {
+                dispatch!();
+            }
+            if at_eof && buf.is_empty() {
+                break;
+            }
         }
-        if at_eof && buf.is_empty() {
-            break;
+        // 尾巴（S1：收尾批次同样计入计时）。**没有在途批次时**（小文件：块数 ≤ 窗口，
+        // 整个文件就是这一批）直接内联编码——省掉「为一批起一个线程」的投递/唤醒往返
+        // （实测 mouse 4 块时该往返占 +7% wall）。
+        if inflight.is_none() && !batch.is_empty() {
+            let recs: Vec<(u32, u32)> = batch.iter().map(|(i, r, _)| (*i, *r)).collect();
+            let t_w = std::time::Instant::now();
+            let encoded = encode_batch(&batch, fmt, opts, winners.as_ref())?;
+            write_encoded(&encoded, recs, &mut writer, &mut index, &mut out_pos, &mut stats)?;
+            t_harvest += t_w.elapsed();
+            batch.clear();
+        } else {
+            dispatch!();
+            if let Some((recs, h)) = inflight.take() {
+                let t_w = std::time::Instant::now();
+                harvest_batch(h, recs, &mut writer, &mut index, &mut out_pos, &mut stats)?;
+                t_harvest += t_w.elapsed();
+            }
         }
-    }
-    if !batch.is_empty() {
-        // S1：收尾 flush 也纳入计时——此前漏计，块数<线程数时编码全落进 "other"、flush 恒 0。
-        let t_f = std::time::Instant::now();
-        flush_batch(
-            &mut writer,
-            &mut batch,
-            fmt,
-            opts,
-            winners.as_ref(),
-            &mut index,
-            &mut out_pos,
-            &mut stats,
-        )?;
-        t_flush += t_f.elapsed();
-    }
+        Ok(())
+    });
+    scope?;
+
     if timing {
         let wall = t_start.elapsed();
-        let other = wall - t_scan - t_probe - t_flush;
+        let other = wall - t_scan - t_probe - t_harvest;
         eprintln!(
-            "grz-timing: wall={:.2}s scan={:.2}s probe={:.2}s flush(并行编码+写)={:.2}s other={:.2}s (read={:.2}s copy={:.2}s resid={:.2}s)",
+            "grz-timing: wall={:.2}s scan={:.2}s probe={:.2}s harvest(等并行编码+写)={:.2}s other={:.2}s \
+             (read={:.2}s copy={:.2}s hash={:.2}s resid={:.2}s) window={window}",
             wall.as_secs_f64(),
             t_scan.as_secs_f64(),
             t_probe.as_secs_f64(),
-            t_flush.as_secs_f64(),
+            t_harvest.as_secs_f64(),
             other.as_secs_f64(),
             t_read.as_secs_f64(),
             t_copy.as_secs_f64(),
-            (other - t_read - t_copy).as_secs_f64()
+            t_hash.as_secs_f64(),
+            (other - t_read - t_copy - t_hash).as_secs_f64(),
         );
     }
 
@@ -576,27 +618,65 @@ pub fn compress_stream<R: Read, W: Write>(
     Ok(stats)
 }
 
-#[allow(clippy::too_many_arguments)] // 内部批处理辅助：writer/批次/格式/选项/选择器/索引/偏移/统计均为必要上下文
-fn flush_batch<W: Write>(
-    writer: &mut W,
-    batch: &mut Vec<(u32, u32, Vec<u8>)>,
+/// 一批 VBlock 的编码结果：每个 VBlock → (容器字节, vblock digest)。
+type EncodedVBlocks = Vec<(Vec<u8>, u64)>;
+/// 后台编码线程句柄。
+type ScopedBatchHandle<'sc> = std::thread::ScopedJoinHandle<'sc, GzResult<EncodedVBlocks>>;
+/// 在途批次：(VBlock 序号与记录数, 编码线程句柄)。序号/记录数用于 Footer 索引与统计。
+type InFlightBatch<'sc> = (Vec<(u32, u32)>, ScopedBatchHandle<'sc>);
+
+/// 并行编码一批 VBlock（在后台线程内跑，仍用同一个 rayon 全局池）。
+/// rayon `collect` 保持输入顺序 → 输出确定性；返回顺序与 `batch` 一一对应。
+fn encode_batch(
+    batch: &[(u32, u32, Vec<u8>)],
     fmt: &dyn FormatCodec,
     opts: &CompressOptions,
     winners: Option<&HashMap<u8, (Codec, Compressor)>>,
+) -> GzResult<Vec<(Vec<u8>, u64)>> {
+    batch
+        .par_iter()
+        .map(|(i, recs, input)| encode_vblock(*i, *recs, input, fmt, opts, winners))
+        .collect()
+}
+
+/// 按 FIFO 收割一批已编码结果：写出 + 记索引。
+/// 写出顺序 = 批次顺序 = VBlock 顺序 → 与旧的同步 `flush_batch` 字节级一致。
+fn harvest_batch<'sc, W: Write>(
+    handle: ScopedBatchHandle<'sc>,
+    recs: Vec<(u32, u32)>,
+    writer: &mut W,
     index: &mut Vec<(u64, u64, u32, u64)>,
     out_pos: &mut u64,
     stats: &mut Stats,
 ) -> GzResult<()> {
-    // 并行编码，rayon 的 collect 保持输入顺序 → 输出确定性。
-    let encoded: GzResult<Vec<(Vec<u8>, u64)>> = batch
-        .par_iter()
-        .map(|(i, recs, input)| encode_vblock(*i, *recs, input, fmt, opts, winners))
-        .collect();
-    let encoded = encoded?;
-    for ((i, recs, _input), (vb, digest)) in batch.drain(..).zip(encoded) {
-        let _ = i;
-        writer.write_all(&vb)?;
-        index.push((*out_pos, vb.len() as u64, recs, digest));
+    let encoded = handle
+        .join()
+        .map_err(|_| GzError::Codec("并行编码线程异常终止".into()))??;
+    write_encoded(&encoded, recs, writer, index, out_pos, stats)
+}
+
+/// 写出一批编码结果并记索引（在途批次与内联收尾共用）。
+fn write_encoded<W: Write>(
+    encoded: &[(Vec<u8>, u64)],
+    recs: Vec<(u32, u32)>,
+    writer: &mut W,
+    index: &mut Vec<(u64, u64, u32, u64)>,
+    out_pos: &mut u64,
+    stats: &mut Stats,
+) -> GzResult<()> {
+    // 显式长度断言：std/rayon prelude 都没有 `zip_eq`，而 zip 在长度不等时会静默截断
+    // （截断 = 少写 VBlock / 索引缺项 = 容器损坏），故先断言再迭代。
+    debug_assert_eq!(recs.len(), encoded.len(), "批次记录数与编码结果数不一致");
+    if recs.len() != encoded.len() {
+        return Err(GzError::Codec(format!(
+            "内部错误：批次记录数 {} 与编码结果数 {} 不一致",
+            recs.len(),
+            encoded.len()
+        )));
+    }
+    for ((_vb_i, num_records), (vb, digest)) in recs.into_iter().zip(encoded) {
+        writer.write_all(vb)?;
+        index.push((*out_pos, vb.len() as u64, num_records, *digest));
         *out_pos += vb.len() as u64;
     }
     stats.vblocks = index.len() as u64;
@@ -1125,20 +1205,53 @@ fn comp_name(id: u8) -> &'static str {
 
 // ------------------------- 并行流式解压（并行解码 + 并行 gzip member） -------------------------
 
-type PlainMember = (Vec<u8>, Option<Vec<u8>>);
+/// 线程局部 libdeflate 压缩器（含其内部工作区）与输出缓冲。
+///
+/// `libdeflater::Compressor::new` 会按 level 申请一块工作区（level 6 约 1MB）并在首次
+/// 使用时缺页；输出解压成员切小（每 256KiB 一个）后，每次新建的分配/缺页成本会盖过
+/// 压缩本身（实测 big_mouse 解压 CPU 31.8s→38.3s）。libdeflate 单次 `*_compress` 调用
+/// 自包含、结果只取决于 (level, 输入字节)，因此跨成员复用不改变任何输出字节。
+pub(crate) struct DeflateScratch {
+    pub level: i32,
+    pub c: libdeflater::Compressor,
+    pub out: Vec<u8>,
+}
+
+thread_local! {
+    pub(crate) static DEFLATE_SCRATCH: std::cell::RefCell<Option<DeflateScratch>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// 取（必要时按 level 重建）当前线程的压缩器 + 输出缓冲，在其上跑 `f`。
+pub(crate) fn with_deflate_scratch<R, F>(level: i32, f: F) -> GzResult<R>
+where
+    F: FnOnce(&mut libdeflater::Compressor, &mut Vec<u8>) -> GzResult<R>,
+{
+    DEFLATE_SCRATCH.with(|cell| {
+        let mut cell = cell.borrow_mut();
+        if cell.as_ref().map_or(true, |d| d.level != level) {
+            let lvl = libdeflater::CompressionLvl::new(level)
+                .unwrap_or_else(|_| libdeflater::CompressionLvl::fastest());
+            *cell = Some(DeflateScratch { level, c: libdeflater::Compressor::new(lvl), out: Vec::new() });
+        }
+        let d = cell.as_mut().unwrap();
+        f(&mut d.c, &mut d.out)
+    })
+}
 
 fn gzip_bytes(data: &[u8], level: u32) -> GzResult<Vec<u8>> {
     // libdeflate 的 gzip 压缩（标准 gzip 容器，gunzip/zcat/MultiGzDecoder 可读），
     // 比 flate2(miniz_oxide) 的 GzEncoder 快数倍，直接加速解压阶段的 gzip 重压缩。
-    let lvl = libdeflater::CompressionLvl::new(level.clamp(1, 12) as i32)
-        .unwrap_or_else(|_| libdeflater::CompressionLvl::fastest());
-    let mut c = libdeflater::Compressor::new(lvl);
-    let mut out = vec![0u8; c.gzip_compress_bound(data.len())];
-    let n = c
-        .gzip_compress(data, &mut out)
-        .map_err(|e| GzError::Codec(format!("libdeflate gzip 压缩失败: {e:?}")))?;
-    out.truncate(n);
-    Ok(out)
+    with_deflate_scratch(level.clamp(1, 12) as i32, |c, out| {
+        let bound = c.gzip_compress_bound(data.len());
+        if out.len() < bound {
+            out.resize(bound, 0);
+        }
+        let n = c
+            .gzip_compress(data, &mut out[..bound])
+            .map_err(|e| GzError::Codec(format!("libdeflate gzip 压缩失败: {e:?}")))?;
+        Ok(out[..n].to_vec())
+    })
 }
 
 struct RawSection {
@@ -1159,7 +1272,8 @@ struct RawVBlock {
 /// [`decompress_parallel`] 的输出形态。
 ///
 /// - `Plain`：解码出的明文直接写出；
-/// - `GzipMember`：每 VBlock 明文独立压成一个 gzip 成员（multi-member gzip）；
+/// - `GzipMember`：每 VBlock 明文再切成 [`OUT_MEMBER_BYTES`] 小段，每段一个 gzip 成员
+///   （multi-member gzip，段间并行）；
 /// - `BgzfMember`：每 VBlock 明文独立压成 BGZF 成员流（无 EOF），主循环顺序拼接、
 ///   流尾追加单个 [`crate::parse::bam::BGZF_EOF`]——deflate 在解码 worker 内并行，
 ///   主循环只剩拷贝（R3：旧 BgzfWriter 串行 deflate 曾占 BAM 解压墙钟 ~90%）。
@@ -1168,14 +1282,6 @@ pub enum OutFlavor {
     Plain,
     GzipMember,
     BgzfMember,
-}
-
-fn out_member(flavor: OutFlavor, plain: &[u8], level: u32) -> GzResult<Option<Vec<u8>>> {
-    match flavor {
-        OutFlavor::GzipMember => Ok(Some(gzip_bytes(plain, level)?)),
-        OutFlavor::BgzfMember => Ok(Some(crate::parse::bam::bgzf_members(plain)?)),
-        OutFlavor::Plain => Ok(None),
-    }
 }
 
 /// 解码一个已读取压缩字节的 VBlock → 该块明文字节（含 section crc32 与 vblock digest 校验）。
@@ -1187,17 +1293,20 @@ fn decode_raw_vblock(raw: &RawVBlock, fmt: &dyn FormatCodec) -> GzResult<Vec<u8>
     fmt.from_sections(&recon_sections)
 }
 
-/// 并行解压：顺序读取 VBlock 压缩字节 → rayon 并行解码（+ 并行输出成员）→ 按序写出。
+/// 并行解压：顺序读取 VBlock 压缩字节 → rayon 并行解码（+ 并行输出成员）→ 写出线程按序摘要+落盘。
 ///
-/// - [`OutFlavor::GzipMember`]：每 VBlock 明文独立压缩为一个 gzip 成员，输出为
-///   **multi-member gzip**（`gunzip`/`zcat`/`flate2::MultiGzDecoder` 可正常读取），
-///   解压吞吐随线程近线性扩展。
+/// - [`OutFlavor::GzipMember`]：每 VBlock 明文按 [`OUT_MEMBER_BYTES`] 切段，每段独立压成
+///   一个 gzip 成员，输出为 **multi-member gzip**（`gunzip`/`zcat`/`flate2::MultiGzDecoder`
+///   可正常读取）。成员粒度与 VBlock 解耦后，gzip 重压缩并行度不再受块数限制
+///   （旧行为：mouse 仅 4 成员 → 并行度 4，gzip 占其解压墙钟 ~43%）。
 /// - [`OutFlavor::BgzfMember`]：每 VBlock 明文独立压成 BGZF 成员流（无 EOF），主循环
 ///   顺序拼接、流尾追加单个 EOF；deflate 并行在 worker 内（BAM 解压关键路径）。
 /// - [`OutFlavor::Plain`]：并行解码后直接写出明文。
 /// - 三级校验（section crc32、vblock xxh3、file xxh3）与串行 [`decompress_stream`] 完全一致，
 ///   输出明文字节级相同（含末尾换行按 `original_size` 裁剪）。
-pub fn decompress_parallel<R: Read, W: Write>(
+/// - 解码按 [`DECODE_WINDOW_MAX`] 有界窗口分批（读/解码/写出三段重叠），
+///   明文 md5 与文件 xxh3 在专用写出线程按序计算（md5 为顺序摘要，不分块拼接）。
+pub fn decompress_parallel<R: Read, W: Write + Send>(
     mut reader: R,
     mut writer: W,
     reference: Option<Arc<crate::reference::Reference>>,
@@ -1285,236 +1394,487 @@ pub fn decompress_parallel<R: Read, W: Write>(
     let threads = if threads == 0 { rayon::current_num_threads().max(1) } else { threads.max(1) };
 
     let mut stats = Stats::default();
-    let mut file_hash = Xxh3::new();
-    let mut content_md5 = md5::Md5::new();
-    let mut written = 0u64;
-    let mut vb_count = 0u64;
-    let mut batch: Vec<RawVBlock> = Vec::new();
-    // 延迟最后一个 VBlock 的明文，用于末尾换行裁剪（与串行 pending 语义一致）。
-    let mut pending_tail: Option<(Vec<u8>, Option<Vec<u8>>)> = None;
-    // GRZ_TIMING 诊断：解压分相计时（dec=并行解码 collect 墙钟；flush=md5+写；
-    // sec/fmt/gz=跨块 CPU 累计，非墙钟）。
+    // GRZ_TIMING 诊断：解压分相计时（dec=并行解码墙钟累计；sink=写出线程忙时；
+    // sec/fmt/gz=跨块累计，非严格墙钟）。
     let timing = std::env::var_os("GRZ_TIMING").is_some();
     let t_start = std::time::Instant::now();
-    let mut t_dec = std::time::Duration::ZERO;
-    let mut t_flush = std::time::Duration::ZERO;
+    let t_dec = std::sync::atomic::AtomicU64::new(0);
+    let sink_busy = std::sync::atomic::AtomicU64::new(0);
+    let t_read = std::sync::atomic::AtomicU64::new(0);
+    let t_send = std::sync::atomic::AtomicU64::new(0);
     let a_sec = std::sync::atomic::AtomicU64::new(0);
     let a_fmt = std::sync::atomic::AtomicU64::new(0);
     let a_gz = std::sync::atomic::AtomicU64::new(0);
 
-    // 写出一个"确定非全局末尾"的 VBlock：先 flush 上一个 pending_tail。
-    macro_rules! flush_plain {
-        ($plain:expr, $member:expr, $nrec:expr) => {{
-            stats.record_count += $nrec as u64;
-            if let Some((pp, pm)) = pending_tail.replace(($plain, $member)) {
-                let plen = pp.len();
-                file_hash.update(&pp);
-                content_md5.update(&pp);
-                let out = match pm {
-                    Some(m) => m,
-                    None => pp,
-                };
-                writer.write_all(&out)?;
-                written += plen as u64;
-            }
-        }};
-    }
-
-    loop {
-        let tag = read_exact(&mut reader, 4)?;
-        if tag == FT_MAGIC {
-            break;
-        }
-        if tag != VB_MAGIC {
-            return Err(GzError::InvalidFile("VBlock/Footer 魔数错误".into()));
-        }
-        let _vblock_i = rd_u32(&mut reader)?;
-        let num_records = rd_u32(&mut reader)?;
-        let digest = rd_u64(&mut reader)?;
-        let section_count = rd_u16(&mut reader)? as usize;
-        let mut sections = Vec::with_capacity(section_count);
-        for _ in 0..section_count {
-            let kind = read_exact(&mut reader, 1)?[0];
-            let codec_id = read_exact(&mut reader, 1)?[0];
-            let comp_id = read_exact(&mut reader, 1)?[0];
-            let recon_len = rd_u32(&mut reader)?;
-            let comp_len = rd_u32(&mut reader)?;
-            let crc = rd_u32(&mut reader)?;
-            let payload = read_exact(&mut reader, comp_len as usize)?;
-            sections.push(RawSection { kind, codec_id, comp_id, recon_len, crc, payload });
-        }
-        batch.push(RawVBlock { num_records, digest, sections });
-        vb_count += 1;
-        if batch.len() >= threads {
-            let t_b = std::time::Instant::now();
-            let decoded: Vec<GzResult<PlainMember>> = batch
-                .par_iter()
-                .map(|rb| {
-                    let s0 = std::time::Instant::now();
-                    let sections = decode_raw_vblock_sections(rb)?;
-                    let s1 = std::time::Instant::now();
-                    let plain = fmt.from_sections(&sections)?;
-                    let s2 = std::time::Instant::now();
-                    let member = out_member(flavor, &plain, level)?;
-                    a_sec.fetch_add(s1.saturating_duration_since(s0).as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
-                    a_fmt.fetch_add(s2.saturating_duration_since(s1).as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
-                    a_gz.fetch_add(s2.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
-                    Ok((plain, member))
-                })
-                .collect();
-            t_dec += t_b.elapsed();
-            for (i, d) in decoded.into_iter().enumerate() {
-                let nrec = batch[i].num_records;
-                let (plain, member) = d?;
-                let t_f = std::time::Instant::now();
-                flush_plain!(plain, member, nrec);
-                t_flush += t_f.elapsed();
-            }
-            batch.clear();
-        }
-    }
-
-    // ---- Footer ----
-    let t_footer_start = std::time::Instant::now();
-    let vblock_count = rd_u32(&mut reader)? as usize;
-    let original_size = rd_u64(&mut reader)?;
-    let _record_count = rd_u64(&mut reader)?;
-    let file_checksum = rd_u64(&mut reader)?;
-    let checksum_algo = read_exact(&mut reader, 1)?[0];
-    let on_len = rd_u16(&mut reader)? as usize;
-    let orig_name = read_exact(&mut reader, on_len)?;
-    let mut foot_cover = Vec::new();
-    foot_cover.extend_from_slice(&(vblock_count as u32).to_le_bytes());
-    foot_cover.extend_from_slice(&original_size.to_le_bytes());
-    foot_cover.extend_from_slice(&(_record_count).to_le_bytes());
-    foot_cover.extend_from_slice(&file_checksum.to_le_bytes());
-    foot_cover.push(checksum_algo);
-    foot_cover.extend_from_slice(&(on_len as u16).to_le_bytes());
-    foot_cover.extend_from_slice(&orig_name);
-    if vblock_count as u64 != vb_count {
-        return Err(GzError::InvalidFile(format!(
-            "Footer VBlock 数 {vblock_count} != 实际 {vb_count}"
-        )));
-    }
-    for _ in 0..vblock_count {
-        let off = rd_u64(&mut reader)?;
-        let cl = rd_u64(&mut reader)?;
-        let nr = rd_u32(&mut reader)?;
-        let dg = rd_u64(&mut reader)?;
-        foot_cover.extend_from_slice(&off.to_le_bytes());
-        foot_cover.extend_from_slice(&cl.to_le_bytes());
-        foot_cover.extend_from_slice(&nr.to_le_bytes());
-        foot_cover.extend_from_slice(&dg.to_le_bytes());
-    }
-    let footer_crc = rd_u32(&mut reader)?;
-    if crc32(&foot_cover) != footer_crc {
-        return Err(GzError::Checksum {
-            location: "footer".into(),
-            expected: footer_crc,
-            actual: crc32(&foot_cover),
+    // ---- 写出侧流水线（R7-2）----
+    // 旧实现把「明文 md5 + 文件 xxh3 + write」放在主线程 flush_plain! 里串行做：
+    // big_mouse 531MB 明文的 md5 ≈1.1s，占其解压墙钟（2.3s）近一半。md5 是顺序摘要、
+    // 不能分块并行拼接，因此改为**两级专用线程按序消费**（md5 级 → 写盘+xxh3 级），
+    // 与并行解码重叠；主循环只投递。通道有界（SINK_QUEUE 块）→ 在途明文受控。
+    let inflight_max = decode_inflight(threads);
+    let mut loop_out: GzResult<Decoded> = Err(GzError::InvalidFile("解压主循环未运行".into()));
+    let mut md5_out: Option<GzResult<[u8; 16]>> = None;
+    let mut sink_out: Option<GzResult<SinkOut>> = None;
+    let sink_err: std::sync::Arc<std::sync::Mutex<Option<String>>> = Default::default();
+    {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<ChunkOut>(SINK_QUEUE);
+        let (tx2, rx2) = std::sync::mpsc::sync_channel::<ChunkOut>(SINK_QUEUE);
+        std::thread::scope(|s| {
+            let wr = s.spawn({
+                let err2 = sink_err.clone();
+                let busy = &sink_busy;
+                move || {
+                    let t0 = std::time::Instant::now();
+                    let r =
+                        write_stage(rx2, &mut writer, flavor == OutFlavor::BgzfMember, &err2);
+                    if let Err(e) = &r {
+                        *err2.lock().unwrap() = Some(e.to_string());
+                    }
+                    busy.store(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                    r
+                }
+            });
+            let md = s.spawn({
+                let err2 = sink_err.clone();
+                move || {
+                    let r = md5_stage(rx, tx2, &err2);
+                    if let Err(e) = &r {
+                        *err2.lock().unwrap() = Some(e.to_string());
+                    }
+                    r
+                }
+            });
+            loop_out = decode_vblocks(
+                &mut reader,
+                &*fmt,
+                flavor,
+                level,
+                inflight_max,
+                &tx,
+                &sink_err,
+                &t_dec,
+                &t_read,
+                &t_send,
+                &a_sec,
+                &a_fmt,
+                &a_gz,
+            );
+            drop(tx); // 末尾块已在 loop 内投递；此处只关闭通道
+            md5_out = Some(md.join().unwrap_or_else(|_| {
+                Err(GzError::Codec("解压 md5 线程异常终止".into()))
+            }));
+            // md5 级退出时其持有的转发 sender 已析构 → 写盘级收到 EOF
+            sink_out = Some(wr.join().unwrap_or_else(|_| {
+                Err(GzError::Codec("解压写盘线程异常终止".into()))
+            }));
         });
     }
+    let dec = loop_out?;
+    let md5 = md5_out
+        .take()
+        .unwrap_or_else(|| Err(GzError::Codec("解压 md5 线程未启动".into())))?;
+    let sink = sink_out
+        .take()
+        .unwrap_or_else(|| Err(GzError::Codec("解压写盘线程未启动".into())))?;
 
-    // 处理未满一批的尾巴
-    let t_o0 = std::time::Instant::now();
-    if !batch.is_empty() {
-        let t_b = std::time::Instant::now();
-        let decoded: Vec<GzResult<PlainMember>> = batch
-            .par_iter()
-            .map(|rb| {
-                let s0 = std::time::Instant::now();
-                let sections = decode_raw_vblock_sections(rb)?;
-                let s1 = std::time::Instant::now();
-                let plain = fmt.from_sections(&sections)?;
-                let s2 = std::time::Instant::now();
-                let member = out_member(flavor, &plain, level)?;
-                a_sec.fetch_add(s1.saturating_duration_since(s0).as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
-                a_fmt.fetch_add(s2.saturating_duration_since(s1).as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
-                a_gz.fetch_add(s2.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
-                Ok((plain, member))
-            })
-            .collect();
-        t_dec += t_b.elapsed();
-        for (i, d) in decoded.into_iter().enumerate() {
-            let nrec = batch[i].num_records;
-            let (plain, member) = d?;
-            let t_f = std::time::Instant::now();
-            flush_plain!(plain, member, nrec);
-            t_flush += t_f.elapsed();
-        }
-        batch.clear();
+    if sink.written != dec.original_size {
+        return Err(GzError::Integrity { expected: dec.original_size, actual: sink.written });
     }
-
-    // 最后一个 VBlock：按 original_size 裁剪末尾多余换行，再写出。
-    let t_o1 = std::time::Instant::now();
-    if let Some((mut plain, member)) = pending_tail.take() {
-        let mut trimmed = false;
-        while (written + plain.len() as u64) > original_size {
-            if plain.last() == Some(&b'\n') {
-                plain.pop();
-                trimmed = true;
-            } else {
-                break;
-            }
-        }
-        let plen = plain.len();
-        file_hash.update(&plain);
-        content_md5.update(&plain);
-        match flavor {
-            OutFlavor::Plain => writer.write_all(&plain)?,
-            _ => {
-                // 未裁剪时批内已算好的 member 即该明文的成品，直接复用；仅裁剪
-                // 改变明文后才重算（旧行为无条件重算末块 gzip——实测 mouse
-                // 收尾白白多压一块 ~0.4s）。
-                let out = match member {
-                    Some(m) if !trimmed => Some(m),
-                    _ => out_member(flavor, &plain, level)?,
-                };
-                writer.write_all(out.as_ref().expect("非 Plain 必有成员"))?;
-            }
-        }
-        written += plen as u64;
+    if dec.file_checksum != 0 && sink.file_hash != dec.file_checksum {
+        return Err(GzError::Integrity { expected: dec.file_checksum, actual: sink.file_hash });
     }
-    let t_o2 = std::time::Instant::now();
-    if flavor == OutFlavor::BgzfMember {
-        writer.write_all(crate::parse::bam::BGZF_EOF)?;
-    }
-    writer.flush()?;
-
-    if written != original_size {
-        return Err(GzError::Integrity { expected: original_size, actual: written });
-    }
-    if file_checksum != 0 && file_hash.digest() != file_checksum {
-        return Err(GzError::Integrity { expected: file_checksum, actual: file_hash.digest() });
-    }
-    stats.original_size = original_size;
-    stats.vblocks = vb_count;
-    stats.file_checksum = file_checksum;
-    stats.content_md5 = content_md5.finalize().into();
+    stats.original_size = dec.original_size;
+    stats.vblocks = dec.vb_count;
+    stats.record_count = dec.record_count;
+    stats.file_checksum = dec.file_checksum;
+    stats.content_md5 = md5;
     if timing {
-        let wall = t_start.elapsed();
-        let t_read = t_footer_start.duration_since(t_start);
-        let s = |a: &std::sync::atomic::AtomicU64| -> f64 {
+        let f = |a: &std::sync::atomic::AtomicU64| -> f64 {
             a.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e9
         };
         eprintln!(
-            "grz-dec-timing: wall={:.2}s read={:.2}s dec(par)={:.2}s flush={:.2}s other={:.2}s \
-             (footer={:.2}s tailfin={:.2}s rest={:.2}s) | \
-             sec_cpu={:.2}s fmt_cpu={:.2}s gz_cpu={:.2}s",
-            wall.as_secs_f64(),
-            t_read.as_secs_f64(),
-            t_dec.as_secs_f64(),
-            t_flush.as_secs_f64(),
-            wall.as_secs_f64() - t_read.as_secs_f64() - t_dec.as_secs_f64() - t_flush.as_secs_f64(),
-            (t_o0.saturating_duration_since(t_footer_start)).as_secs_f64(),
-            (t_o2.saturating_duration_since(t_o1)).as_secs_f64(),
-            wall.saturating_sub(t_o2.saturating_duration_since(t_start)).as_secs_f64(),
-            s(&a_sec),
-            s(&a_fmt),
-            s(&a_gz),
+            "grz-dec-timing: wall={:.2}s read={:.2}s wait(等在途最老一个)={:.2}s send(等下游)={:.2}s \
+             sink(异步 md5→写)={:.2}s inflight={inflight_max} member_kb={}\
+             | sec={:.2}s fmt={:.2}s gz={:.2}s",
+            t_start.elapsed().as_secs_f64(),
+            f(&t_read),
+            f(&t_dec),
+            f(&t_send),
+            f(&sink_busy),
+            OUT_MEMBER_BYTES / 1024,
+            f(&a_sec),
+            f(&a_fmt),
+            f(&a_gz),
         );
     }
     Ok(stats)
+}
+
+// ---------------- R7：解压输出成员分块 + 有界解码窗口 ----------------
+
+/// [`OutFlavor::GzipMember`] 输出成员的目标明文大小（字节）。
+///
+/// 旧实现每 VBlock（默认 16MB）一个成员 → 中小文件成员数远小于线程数
+/// （mouse 仅 4 个成员，gzip 重压缩并行度只有 4，实测占其解压墙钟 ~43%）。
+/// 切成小成员后 gzip 在 rayon 上全核并行；输出仍是合法 multi-member gzip。
+/// 取值见 `.work/route2/scan/scan.csv`：64 KiB / 256 KiB / 1 MiB 三档解压墙钟在噪声内
+/// 同级，1 MiB 的还原体积最小（genozip 同数据还原体积的 88–92%）且 CPU 最低 → 取 1 MiB；
+/// 解压输出 gzip 的 `--level` 保持默认 6（实测 level 1 会让还原体积越过
+/// 「genozip ×1.05」上限：wgs 119%、atac 104%）。
+const OUT_MEMBER_BYTES: usize = 1 << 20;
+
+/// 在途 VBlock 解码任务上限：不再「攒满 threads 块才解码」（整文件明文驻留），
+/// 也不再每批一个同步屏障；改为逐个派发、只等最老一个，使 读/解码/摘要+写 连续重叠。
+/// 取值见 `.work/route2/`：16 在 big_mouse 上同时优于小窗口的并行度与大窗口的内存。
+const DECODE_INFLIGHT_MAX: usize = 16;
+
+/// 写出线程的在途块数（有界通道容量）。
+const SINK_QUEUE: usize = 4;
+
+fn decode_inflight(threads: usize) -> usize {
+    threads.clamp(1, DECODE_INFLIGHT_MAX).max(2)
+}
+
+/// 解压写出侧「一个 VBlock 的成品」：明文（供顺序摘要）+ 要写出的字节。
+/// `out` 为空表示直接写 `plain`（[`OutFlavor::Plain`]）。
+struct ChunkOut {
+    plain: Vec<u8>,
+    out: Vec<Vec<u8>>,
+}
+
+/// 写出侧产物：写出字节数 + 明文流 xxh3（md5 由第一级单独返回）。
+struct SinkOut {
+    written: u64,
+    file_hash: u64,
+}
+
+/// 解码主循环产物：Footer 关键字段 + 循环计数。
+struct Decoded {
+    original_size: u64,
+    file_checksum: u64,
+    vb_count: u64,
+    record_count: u64,
+}
+
+/// 写出侧第一级：按序对明文做 MD5（顺序摘要，不能分块并行拼接），随后把块转发给写盘级。
+/// 转发是所有权移动，不复制明文。
+fn md5_stage(
+    rx: std::sync::mpsc::Receiver<ChunkOut>,
+    tx: std::sync::mpsc::SyncSender<ChunkOut>,
+    err: &std::sync::Mutex<Option<String>>,
+) -> GzResult<[u8; 16]> {
+    use md5::Digest as _;
+    let mut content_md5 = md5::Md5::new();
+    while let Ok(ch) = rx.recv() {
+        content_md5.update(&ch.plain);
+        if tx.send(ch).is_err() {
+            // 下游已退出：错误由其记录，这里只停止。
+            break;
+        }
+    }
+    let out = content_md5.finalize().into();
+    let msg = err.lock().unwrap().clone();
+    match msg {
+        Some(m) => Err(GzError::Io(std::io::Error::other(m))),
+        None => Ok(out),
+    }
+}
+
+/// 写出侧第二级：按序落盘 + 明文流 xxh3。
+/// 摘要/校验语义与旧主线程 `flush_plain!` 逐字节一致（同一顺序、同一输入）。
+/// `bgzf_eof`：BAM 输出在所有成员之后追加单个 BGZF EOF 块（不计入明文字节数，
+/// 与旧实现同一位置）。
+fn write_stage<W: Write>(
+    rx: std::sync::mpsc::Receiver<ChunkOut>,
+    w: &mut W,
+    bgzf_eof: bool,
+    err: &std::sync::Mutex<Option<String>>,
+) -> GzResult<SinkOut> {
+    // 落盘失败必须**先记录真实文案再返回**：主循环（emit_chunk → sink_dead）与 md5 级
+    // 都会立刻读取该共享槽，晚于返回就会退化成泛化文案。
+    let fail = |e: GzError| -> GzError {
+        *err.lock().unwrap() = Some(e.to_string());
+        e
+    };
+    let mut file_hash = Xxh3::new();
+    let mut written = 0u64;
+    while let Ok(ch) = rx.recv() {
+        file_hash.update(&ch.plain);
+        let r = if ch.out.is_empty() {
+            w.write_all(&ch.plain).map_err(GzError::Io)
+        } else {
+            let mut r = Ok(());
+            for m in &ch.out {
+                if let Err(e) = w.write_all(m).map_err(GzError::Io) {
+                    r = Err(e);
+                    break;
+                }
+            }
+            r
+        };
+        if let Err(e) = r {
+            return Err(fail(e));
+        }
+        written += ch.plain.len() as u64;
+    }
+    if bgzf_eof {
+        if let Err(e) = w.write_all(crate::parse::bam::BGZF_EOF).map_err(GzError::Io) {
+            return Err(fail(e));
+        }
+    }
+    if let Err(e) = w.flush().map_err(GzError::Io) {
+        return Err(fail(e));
+    }
+    // 上游级（md5）若已失败，其文案已在槽中：如实上浮，不掩盖。
+    let msg = err.lock().unwrap().clone();
+    match msg {
+        Some(m) => Err(GzError::Io(std::io::Error::other(m))),
+        None => Ok(SinkOut { written, file_hash: file_hash.digest() }),
+    }
+}
+
+/// 生成一个明文的输出成员集合。
+///
+/// - [`OutFlavor::GzipMember`]：按 [`OUT_MEMBER_BYTES`] 切块，**每块一个 gzip 成员**，
+///   块间用 rayon 并行（嵌套在 VBlock 级 map 内，靠 work-stealing 补足小文件的并行度）；
+/// - [`OutFlavor::BgzfMember`]：BGZF 成员流（内部已按 64KiB 分块，见 bam::bgzf_members）；
+/// - [`OutFlavor::Plain`]：无成员，写出线程直接写明文。
+fn out_members(flavor: OutFlavor, plain: &[u8], level: u32) -> GzResult<Vec<Vec<u8>>> {
+    match flavor {
+        OutFlavor::GzipMember => {
+            if plain.is_empty() {
+                return Ok(vec![gzip_bytes(plain, level)?]);
+            }
+            plain.par_chunks(OUT_MEMBER_BYTES).map(|c| gzip_bytes(c, level)).collect()
+        }
+        OutFlavor::BgzfMember => Ok(vec![crate::parse::bam::bgzf_members(plain)?]),
+        OutFlavor::Plain => Ok(Vec::new()),
+    }
+}
+
+/// 写出投递状态：末尾 VBlock 暂存（末尾换行要按 `original_size` 裁剪，故不能提前写出）
+/// + 已投递明文字节数（裁剪判据，与旧 `written` 同义）。
+#[derive(Default)]
+struct SinkState {
+    pending_tail: Option<ChunkOut>,
+    sent_total: u64,
+}
+
+/// 投递一个 VBlock 成品：先把它暂存，再把上一块（此时已确定不是全局末尾）送入通道。
+fn emit_chunk(
+    ch: ChunkOut,
+    sink: &mut SinkState,
+    tx: &std::sync::mpsc::SyncSender<ChunkOut>,
+    sink_err: &std::sync::Mutex<Option<String>>,
+    t_send: &std::sync::atomic::AtomicU64,
+) -> GzResult<()> {
+    if let Some(prev) = sink.pending_tail.replace(ch) {
+        sink.sent_total += prev.plain.len() as u64;
+        let t0 = std::time::Instant::now();
+        let r = tx.send(prev).map_err(|_| sink_dead(sink_err));
+        t_send.fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        r?;
+    }
+    Ok(())
+}
+
+/// 写出线程已退出（写失败/校验失败）：把它记录的真实错误带回主循环。
+fn sink_dead(sink_err: &std::sync::Mutex<Option<String>>) -> GzError {
+    let msg = sink_err.lock().unwrap().clone().unwrap_or_else(|| "解压写出线程已退出".into());
+    GzError::Io(std::io::Error::other(msg))
+}
+
+/// 解码一个 VBlock：section 并行解码（[`decode_raw_vblock_sections`]）+ `from_sections`
+/// 重组 + 输出成员分块并行（[`out_members`]）。三层都在同一个 rayon 池内靠
+/// work-stealing 协调（无嵌套线程池，不会过订阅）。
+fn decode_one(
+    rb: &RawVBlock,
+    fmt: &dyn FormatCodec,
+    flavor: OutFlavor,
+    level: u32,
+    a_sec: &std::sync::atomic::AtomicU64,
+    a_fmt: &std::sync::atomic::AtomicU64,
+    a_gz: &std::sync::atomic::AtomicU64,
+) -> GzResult<ChunkOut> {
+    let add = |a: &std::sync::atomic::AtomicU64, d: std::time::Duration| {
+        a.fetch_add(d.as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+    };
+    let s0 = std::time::Instant::now();
+    let sections = decode_raw_vblock_sections(rb)?;
+    let s1 = std::time::Instant::now();
+    let plain = fmt.from_sections(&sections)?;
+    let s2 = std::time::Instant::now();
+    let out = out_members(flavor, &plain, level)?;
+    add(a_sec, s1.saturating_duration_since(s0));
+    add(a_fmt, s2.saturating_duration_since(s1));
+    add(a_gz, s2.elapsed());
+    Ok(ChunkOut { plain, out })
+}
+
+/// 并行解码主循环：顺序读取 VBlock 压缩字节 → **逐个**派发解码任务（在途上限
+/// [`DECODE_INFLIGHT_MAX`]）→ 只等待最老的一个并按序投递给写出线程。
+///
+/// 旧实现按 `batch.len() >= threads` 攒批：① 整文件明文一次性驻留（big_mouse 531MB）；
+/// ② 每批一个同步屏障，写出线程要等整批改完才开始摘要，md5/写无法与解码重叠。
+/// 改为「在途窗口 + 只等最老一个」后：读、解码、摘要+写 三段连续重叠，且输出顺序
+/// 仍严格等于 VBlock 顺序。末尾换行裁剪语义不变：最后一块明文暂存到 Footer 读到
+/// `original_size` 后再裁剪投递。
+#[allow(clippy::too_many_arguments)]
+fn decode_vblocks<R: Read>(
+    reader: &mut R,
+    fmt: &dyn FormatCodec,
+    flavor: OutFlavor,
+    level: u32,
+    inflight_max: usize,
+    tx: &std::sync::mpsc::SyncSender<ChunkOut>,
+    sink_err: &std::sync::Mutex<Option<String>>,
+    t_dec: &std::sync::atomic::AtomicU64,
+    t_read: &std::sync::atomic::AtomicU64,
+    t_send: &std::sync::atomic::AtomicU64,
+    a_sec: &std::sync::atomic::AtomicU64,
+    a_fmt: &std::sync::atomic::AtomicU64,
+    a_gz: &std::sync::atomic::AtomicU64,
+) -> GzResult<Decoded> {
+    let mut sink = SinkState::default();
+    let mut vb_count = 0u64;
+    let mut record_count = 0u64;
+    let mut footer = Decoded { original_size: 0, file_checksum: 0, vb_count: 0, record_count: 0 };
+
+    // 注：rayon::scope 的 spawn 不返回句柄（无法「只等最老一个」），故用
+    // std::thread::scope：每个 VBlock 一个宿主线程，其内部并行（section / 输出成员）
+    // 仍走同一个 rayon 全局池——宿主线程只是投递与等待，不构成额外线程池。
+    std::thread::scope(|s| -> GzResult<()> {
+        let mut inflight: std::collections::VecDeque<(
+            u64,
+            std::thread::ScopedJoinHandle<'_, GzResult<ChunkOut>>,
+        )> = std::collections::VecDeque::new();
+        // 收割最老的一个在途任务（唯一的阻塞点），按序投递。
+        macro_rules! join_oldest {
+            () => {
+                if let Some((nrec, h)) = inflight.pop_front() {
+                    record_count += nrec;
+                    let t0 = std::time::Instant::now();
+                    let ch = h
+                        .join()
+                        .map_err(|_| GzError::Codec("并行解码线程异常终止".into()))??;
+                    t_dec.fetch_add(
+                        t0.elapsed().as_nanos() as u64,
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
+                    emit_chunk(ch, &mut sink, tx, sink_err, t_send)?;
+                }
+            };
+        }
+
+        loop {
+            let tr0 = std::time::Instant::now();
+            let tag = read_exact(reader, 4)?;
+            if tag == FT_MAGIC {
+                break;
+            }
+            if tag != VB_MAGIC {
+                return Err(GzError::InvalidFile("VBlock/Footer 魔数错误".into()));
+            }
+            let _vblock_i = rd_u32(reader)?;
+            let num_records = rd_u32(reader)?;
+            let digest = rd_u64(reader)?;
+            let section_count = rd_u16(reader)? as usize;
+            let mut sections = Vec::with_capacity(section_count);
+            for _ in 0..section_count {
+                let kind = read_exact(reader, 1)?[0];
+                let codec_id = read_exact(reader, 1)?[0];
+                let comp_id = read_exact(reader, 1)?[0];
+                let recon_len = rd_u32(reader)?;
+                let comp_len = rd_u32(reader)?;
+                let crc = rd_u32(reader)?;
+                let payload = read_exact(reader, comp_len as usize)?;
+                sections.push(RawSection { kind, codec_id, comp_id, recon_len, crc, payload });
+            }
+            let rb = RawVBlock { num_records, digest, sections };
+            t_read.fetch_add(tr0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+            vb_count += 1;
+            inflight.push_back((
+                num_records as u64,
+                s.spawn(move || decode_one(&rb, fmt, flavor, level, a_sec, a_fmt, a_gz)),
+            ));
+            if inflight.len() > inflight_max {
+                join_oldest!();
+            }
+        }
+
+        // ---- Footer ----
+        let vblock_count = rd_u32(reader)? as usize;
+        let original_size = rd_u64(reader)?;
+        let _record_count = rd_u64(reader)?;
+        let file_checksum = rd_u64(reader)?;
+        let checksum_algo = read_exact(reader, 1)?[0];
+        let on_len = rd_u16(reader)? as usize;
+        let orig_name = read_exact(reader, on_len)?;
+        let mut foot_cover = Vec::new();
+        foot_cover.extend_from_slice(&(vblock_count as u32).to_le_bytes());
+        foot_cover.extend_from_slice(&original_size.to_le_bytes());
+        foot_cover.extend_from_slice(&(_record_count).to_le_bytes());
+        foot_cover.extend_from_slice(&file_checksum.to_le_bytes());
+        foot_cover.push(checksum_algo);
+        foot_cover.extend_from_slice(&(on_len as u16).to_le_bytes());
+        foot_cover.extend_from_slice(&orig_name);
+        if vblock_count as u64 != vb_count {
+            return Err(GzError::InvalidFile(format!(
+                "Footer VBlock 数 {vblock_count} != 实际 {vb_count}"
+            )));
+        }
+        for _ in 0..vblock_count {
+            let off = rd_u64(reader)?;
+            let cl = rd_u64(reader)?;
+            let nr = rd_u32(reader)?;
+            let dg = rd_u64(reader)?;
+            foot_cover.extend_from_slice(&off.to_le_bytes());
+            foot_cover.extend_from_slice(&cl.to_le_bytes());
+            foot_cover.extend_from_slice(&nr.to_le_bytes());
+            foot_cover.extend_from_slice(&dg.to_le_bytes());
+        }
+        let footer_crc = rd_u32(reader)?;
+        if crc32(&foot_cover) != footer_crc {
+            return Err(GzError::Checksum {
+                location: "footer".into(),
+                expected: footer_crc,
+                actual: crc32(&foot_cover),
+            });
+        }
+
+        // 剩余在途任务按序收尾
+        while !inflight.is_empty() {
+            join_oldest!();
+        }
+
+        // 最后一个 VBlock：按 original_size 裁剪末尾多余换行，再投递。
+        if let Some(mut ch) = sink.pending_tail.take() {
+            let mut trimmed = false;
+            while (sink.sent_total + ch.plain.len() as u64) > original_size {
+                if ch.plain.last() == Some(&b'\n') {
+                    ch.plain.pop();
+                    trimmed = true;
+                } else {
+                    break;
+                }
+            }
+            if trimmed {
+                // 明文变短 → 输出成员需重算（仅全局末尾块；触发时通常只裁 0–1 字节）
+                ch.out = out_members(flavor, &ch.plain, level)?;
+            }
+            {
+                let t0 = std::time::Instant::now();
+                let r = tx.send(ch).map_err(|_| sink_dead(sink_err));
+                t_send.fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                r?;
+            }
+        }
+
+        footer = Decoded { original_size, file_checksum, vb_count, record_count };
+        Ok(())
+    })?;
+
+    Ok(footer)
 }
 
 // ------------------------- paired-end FASTQ（R1+R2 单容器） -------------------------
@@ -2323,4 +2683,210 @@ pub fn read_header<R: Read>(reader: &mut R) -> GzResult<HeaderInfo> {
         ref_comp_len,
         created_by: String::from_utf8_lossy(&cb).to_string(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parse::fastq::Fastq;
+    use crate::synth;
+    use flate2::read::MultiGzDecoder;
+    use std::io::Read;
+
+    /// R7：`encode_vblock` 用流式 XXH3 取代「先连接全部 section 再摘要」。
+    /// 二者必须逐位相同，否则 VBlock digest / Footer 索引会变（= .grz 字节变化）。
+    #[test]
+    fn xxh3_streaming_equals_concatenation() {
+        let mut data: Vec<u8> = Vec::new();
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        for _ in 0..200_000 {
+            x = x.wrapping_mul(636_413_622_384_679_3005).wrapping_add(1442695040888963407);
+            data.extend_from_slice(&x.to_le_bytes());
+        }
+        // 任意切块顺序都应与一次性摘要一致（section 边界不影响）
+        for chunk in [1usize, 7, 63, 64, 65, 1000, 65_536] {
+            let mut h = Xxh3::new();
+            for part in data.chunks(chunk) {
+                h.update(part);
+            }
+            assert_eq!(h.digest(), xxh3(&data), "chunk={chunk}");
+        }
+    }
+
+    /// R7：gzip 输出成员按 OUT_MEMBER_BYTES 切分——成员数 = ceil(len/块)，
+    /// 每段独立可解，拼接后仍是合法 multi-member gzip 且解回原明文。
+    #[test]
+    fn gzip_out_members_are_independent_chunks() {
+        let plain: Vec<u8> = (0..(OUT_MEMBER_BYTES * 2 + 1234)).map(|i| (i % 251) as u8).collect();
+        let members = out_members(OutFlavor::GzipMember, &plain, 6).unwrap();
+        assert_eq!(members.len(), 3, "成员数应为 ceil(len/1MiB)");
+        // 每个成员都以 gzip 魔数开头
+        for m in &members {
+            assert_eq!(&m[..2], &[0x1f, 0x8b], "成员缺少 gzip 头");
+        }
+        // 单成员各自可解
+        for (i, m) in members.iter().enumerate() {
+            let mut back = Vec::new();
+            MultiGzDecoder::new(&m[..]).read_to_end(&mut back).unwrap();
+            assert_eq!(back, plain[i * OUT_MEMBER_BYTES..][..back.len()]);
+        }
+        // 拼接整体可解
+        let mut back = Vec::new();
+        let mut cat: Vec<u8> = Vec::new();
+        for m in &members {
+            cat.extend_from_slice(m);
+        }
+        MultiGzDecoder::new(&cat[..]).read_to_end(&mut back).unwrap();
+        assert_eq!(back, plain);
+    }
+
+    /// R7：Plain / BgzfMember 两种形态的成员语义（Plain 无成员；BGZF 单流）。
+    #[test]
+    fn out_members_flavor_shapes() {
+        let plain = b"ACGT".repeat(1000);
+        assert!(out_members(OutFlavor::Plain, &plain, 6).unwrap().is_empty());
+        let bgzf = out_members(OutFlavor::BgzfMember, &plain, 6).unwrap();
+        assert_eq!(bgzf.len(), 1, "BGZF 成员流按 VBlock 交付一个整体");
+        // 空明文：仍产出一个成员（与旧实现一致，避免写出 0 成员的 gzip 流）
+        assert_eq!(out_members(OutFlavor::GzipMember, &[], 6).unwrap().len(), 1);
+    }
+
+    /// R7：压缩侧有界窗口 + 在途批次 FIFO 收割——不同 threads（= 不同窗口）
+    /// 必须产出逐字节相同的 .grz。
+    #[test]
+    fn compress_is_identical_across_window_sizes() {
+        let raw = synth::synth_fastq(20_000, 90, 71);
+        let mut ref_out: Option<Vec<u8>> = None;
+        for threads in [1usize, 2, 3, 8, 16] {
+            let o = CompressOptions {
+                vblock_bytes: 4096,
+                strategy: crate::compress::Strategy::Auto,
+                level: 6,
+                threads,
+                checksum: true,
+                reference: None,
+                embed_reference: false,
+                fast: true,
+                best: false,
+            };
+            let c = compress(&raw, &Fastq, &o).unwrap();
+            match &ref_out {
+                Some(r) => assert_eq!(&c, r, "threads={threads} 输出与 threads=1 不一致"),
+                None => ref_out = Some(c),
+            }
+        }
+        let c = ref_out.unwrap();
+        let back = decompress(&c).unwrap();
+        assert_eq!(back, raw);
+    }
+
+    /// R7：解压侧「在途窗口 + 只等最老一个」的输出必须与串行一致，
+    /// 且跨 threads（含窗口边界）稳定。
+    #[test]
+    fn decompress_pipeline_matches_serial_across_threads() {
+        let raw = synth::synth_fastq(30_000, 90, 72);
+        let o = CompressOptions {
+            vblock_bytes: 8192,
+            strategy: crate::compress::Strategy::Auto,
+            level: 6,
+            threads: 4,
+            checksum: true,
+            reference: None,
+            embed_reference: false,
+            fast: true,
+            best: false,
+        };
+        let c = compress(&raw, &Fastq, &o).unwrap();
+        let serial = decompress(&c).unwrap();
+        assert_eq!(serial, raw);
+        for t in [1usize, 2, 3, 5, 8, 32] {
+            let mut out = Vec::new();
+            let st =
+                decompress_parallel(&c[..], &mut out, None, t, 6, OutFlavor::GzipMember).unwrap();
+            let mut back = Vec::new();
+            MultiGzDecoder::new(&out[..]).read_to_end(&mut back).unwrap();
+            assert_eq!(back, raw, "threads={t} 解压还原明文不一致");
+            assert_eq!(st.content_md5, serial_md5(&raw), "threads={t} 内容 md5 不一致");
+        }
+    }
+
+    /// 写出线程错误回传：输出写入失败必须作为错误浮出（旧实现是主线程 write_all 直接返回）。
+    #[test]
+    fn decompress_reports_write_error() {
+        let raw = synth::synth_fastq(6000, 80, 73);
+        let o = CompressOptions {
+            vblock_bytes: 4096,
+            strategy: crate::compress::Strategy::Auto,
+            level: 6,
+            threads: 4,
+            checksum: true,
+            reference: None,
+            embed_reference: false,
+            fast: true,
+            best: false,
+        };
+        let c = compress(&raw, &Fastq, &o).unwrap();
+        let mut w = FailingWriter { after: 16, written: 0 };
+        let r = decompress_parallel(&c[..], &mut w, None, 4, 6, OutFlavor::Plain);
+        match r {
+            Ok(_) => panic!("写盘失败应返回错误"),
+            Err(e) => {
+                // 必须是写盘线程的原始文案（而非「解压写出线程已退出」这类泛化降级）
+                let s = e.to_string();
+                assert!(s.contains("ENOSPC(sim)"), "应回传写盘失败的真实错误文案，实际: {s}");
+            }
+        }
+    }
+
+    /// 只在前 `after` 字节后开始失败的 writer（模拟 ENOSPC）。
+    struct FailingWriter {
+        after: usize,
+        written: usize,
+    }
+    impl Write for FailingWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if self.written >= self.after {
+                return Err(std::io::Error::new(std::io::ErrorKind::Other, "ENOSPC(sim)"));
+            }
+            self.written += buf.len();
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// 同上，但走「多成员」写出分支（`ch.out` 非空 → 逐成员 write_all）。
+    #[test]
+    fn decompress_reports_write_error_multimember() {
+        let raw = synth::synth_fastq(6000, 80, 74);
+        let o = CompressOptions {
+            vblock_bytes: 4096,
+            strategy: crate::compress::Strategy::Auto,
+            level: 6,
+            threads: 4,
+            checksum: true,
+            reference: None,
+            embed_reference: false,
+            fast: true,
+            best: false,
+        };
+        let c = compress(&raw, &Fastq, &o).unwrap();
+        let mut w = FailingWriter { after: 8, written: 0 };
+        let r = decompress_parallel(&c[..], &mut w, None, 4, 6, OutFlavor::GzipMember);
+        match r {
+            Ok(_) => panic!("写盘失败应返回错误"),
+            Err(e) => {
+                let s = e.to_string();
+                assert!(s.contains("ENOSPC(sim)"), "多成员分支应回传写盘失败的真实文案，实际: {s}");
+            }
+        }
+    }
+
+    fn serial_md5(raw: &[u8]) -> [u8; 16] {
+        use md5::Digest as _;
+        let mut m = md5::Md5::new();
+        m.update(raw);
+        m.finalize().into()
+    }
 }

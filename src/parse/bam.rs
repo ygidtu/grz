@@ -10,7 +10,7 @@ use crate::error::{GzError, GzResult};
 use crate::reference::Reference;
 use crate::varint::{pack_delta_i32, unpack_delta_i32};
 use flate2::read::DeflateDecoder;
-use libdeflater::CompressionLvl;
+use rayon::prelude::*;
 use std::io::{Read, Write};
 
 const SEQ_TABLE: &[u8; 16] = b"=ACMGRSVTWYHKDBN";
@@ -216,17 +216,20 @@ const BGZF_DEFLATE_LEVEL: i32 = 6;
 
 /// BGZF 成员流：按 64 KiB 分块压缩，**不含 EOF**——可按 VBlock 逐块并行生成、
 /// 顺序拼接，流尾统一追加一个 [`BGZF_EOF`]（成员相互独立，BGZF 读取器按序消费）。
+///
+/// 64KiB 分块之间用 rayon 并行（collect 保序 → 字节级不变）：旧实现单 VBlock 内
+/// 串行 deflate，rep.bam 解压时该段占关键路径。
 pub fn bgzf_members(raw: &[u8]) -> GzResult<Vec<u8>> {
     const MAX_UNC: usize = 0x1_0000;
-    let mut out = Vec::new();
     if raw.is_empty() {
+        let mut out = Vec::new();
         out.extend_from_slice(&deflate_block(&[])?);
+        return Ok(out);
     }
-    let mut i = 0usize;
-    while i < raw.len() {
-        let end = (i + MAX_UNC).min(raw.len());
-        out.extend_from_slice(&deflate_block(&raw[i..end])?);
-        i = end;
+    let blocks: Vec<Vec<u8>> = raw.par_chunks(MAX_UNC).map(deflate_block).collect::<GzResult<Vec<_>>>()?;
+    let mut out = Vec::with_capacity(blocks.iter().map(|b| b.len()).sum());
+    for b in blocks {
+        out.extend_from_slice(&b);
     }
     Ok(out)
 }
@@ -243,14 +246,18 @@ fn deflate_block(uncomp: &[u8]) -> GzResult<Vec<u8>> {
     // 关键路径上串行：实测 flate2-6 ≈ 25MB/s（rep.bam 解压 wall 的 ~96%），libdeflate
     // 同级快 ~6-12×、比率同量级（genozip 默认档 likewise 取速度优先的 igzip level-2）。
     // 输出形状不变：raw deflate 流 + BGZF 成员壳（头/BC/CRC32/ISIZE 手工拼装照旧）。
-    let lvl = CompressionLvl::new(BGZF_DEFLATE_LEVEL)
-        .unwrap_or_else(|_| CompressionLvl::fastest());
-    let mut c = libdeflater::Compressor::new(lvl);
-    let mut deflated = vec![0u8; c.deflate_compress_bound(uncomp.len())];
-    let n = c
-        .deflate_compress(uncomp, &mut deflated)
-        .map_err(|e| GzError::Codec(format!("libdeflate deflate 失败: {e:?}")))?;
-    deflated.truncate(n);
+    // 压缩器与输出缓冲按线程复用（见 container::with_deflate_scratch）：BGZF 成员粒度
+    // 只有 64KiB，逐块新建 Compressor 的分配/缺页成本会盖过 deflate 本身。
+    let deflated: Vec<u8> = crate::container::with_deflate_scratch(BGZF_DEFLATE_LEVEL, |c, out| {
+        let bound = c.deflate_compress_bound(uncomp.len());
+        if out.len() < bound {
+            out.resize(bound, 0);
+        }
+        let n = c
+            .deflate_compress(uncomp, &mut out[..bound])
+            .map_err(|e| GzError::Codec(format!("libdeflate deflate 失败: {e:?}")))?;
+        Ok(out[..n].to_vec())
+    })?;
     let bsize = 10 + 2 + 6 + deflated.len() + 8;
     let mut m = Vec::with_capacity(bsize);
     m.extend_from_slice(&[0x1f, 0x8b, 0x08, 0x04, 0, 0, 0, 0, 0, 0xff]);
@@ -2329,6 +2336,28 @@ mod tests {
         let enc = encode_tags_columns(&refs);
         assert_eq!(enc[0], TAGS_SPLIT_MAGIC);
         assert_eq!(decode_tags_columns(&enc).unwrap(), vec![blob]);
+    }
+
+    /// R7：`bgzf_members` 的 64KiB 分块改为 rayon 并行后，必须与「逐块串行」
+    /// 产出逐字节相同（成员边界、CRC/ISIZE 全部不变）。
+    #[test]
+    fn bgzf_members_parallel_equals_serial_chunking() {
+        let mut raw: Vec<u8> = Vec::new();
+        let mut x = 0x2545_F491_4F6C_DD1Du64;
+        while raw.len() < 200_000 {
+            x = x.wrapping_mul(636_413_622_384_679_3005).wrapping_add(1442695040888963407);
+            raw.extend_from_slice(&x.to_le_bytes());
+            raw.extend_from_slice(b"ACGTN");
+        }
+        // 串行参照实现（与并行版同一 deflate_block，只是不用 rayon）
+        let mut serial: Vec<u8> = Vec::new();
+        for chunk in raw.chunks(0x1_0000) {
+            serial.extend_from_slice(&deflate_block(chunk).unwrap());
+        }
+        assert_eq!(bgzf_members(&raw).unwrap(), serial, "并行分块 BGZF 应与串行逐字节一致");
+        // 且解压回原文
+        let back = bgzf_decompress(&bgzf_compress(&raw).unwrap()).unwrap();
+        assert_eq!(back, raw);
     }
 
     #[test]

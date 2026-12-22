@@ -160,6 +160,17 @@ fn main() {
 fn run(cli: &Cli) -> anyhow::Result<i32> {
     // 进度条仅在 -v（且未 -q）时启用；默认模式不产生任何额外输出。
     let show_progress = cli.verbose >= 1 && !cli.quiet;
+    // 解压：把 rayon 全局池钉到 --threads。解压的三层嵌套并行（VBlock × section × 输出
+    // 成员）若在默认全局池（= 逻辑核数，本机 128）上铺开会过订阅——空闲 worker 自旋 +
+    // 压缩器工作区按线程复制：实测 big_mouse 解压 user 33.6s→40.2s、RSS 1.42GB→1.71GB。
+    // 压缩侧刻意不钉：VBlock 编码并发已被有界窗口（COMPRESS_WINDOW_MAX）约束，钉池无收益；
+    // 而 VCF/BAM 的输入解析按行/按记录并行、并行度越高越好，实测钉到 32 会让
+    // vcf_1m 压缩 wall +8%、rep_bam +5%。
+    if let Cmd::Decompress(a) = &cli.cmd {
+        if a.threads > 0 {
+            let _ = rayon::ThreadPoolBuilder::new().num_threads(a.threads).build_global();
+        }
+    }
     match &cli.cmd {
         Cmd::Compress(a) => cmd_compress(a, cli.quiet, show_progress).map(|_| exit::OK),
         Cmd::Decompress(a) => cmd_decompress(a, show_progress).map(|_| exit::OK),
@@ -212,7 +223,7 @@ fn read_container(path: &Path, prog: &IoProgress) -> GzResult<Vec<u8>> {
     }
 }
 
-fn open_write(path: &Path, force: bool) -> GzResult<Box<dyn Write>> {
+fn open_write(path: &Path, force: bool) -> GzResult<Box<dyn Write + Send>> {
     if path.as_os_str() == "-" {
         return Ok(Box::new(stdout()));
     }
